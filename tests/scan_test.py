@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """tools/cleanup/scan.py --dupes: duplicates are found, and secret, key, .env, .ssh and token files are never opened or hashed."""
-import builtins, io, json, ntpath, os, pathlib, posixpath, runpy, sys, tempfile, unittest, contextlib
+import builtins, importlib.util, io, json, ntpath, os, pathlib, posixpath, runpy, shutil, sys, tempfile, unittest, contextlib
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCAN = str(ROOT / "tools" / "cleanup" / "scan.py")
@@ -94,6 +95,42 @@ class OtherUsers(unittest.TestCase):
             p = tmp / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(b"x")
         res = self.scan(tmp / "home" / "me", tmp / "home" / "other" / "deep", tmp / "home" / "me")
         self.assertIn("another user", res[0]["error"]); self.assertNotIn("error", res[1])
+
+
+class PublicSafetyFixtures(unittest.TestCase):
+    """The public-safety scan allows only the exact fixture values in the test files that need them."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("scan_private", ROOT / "scripts" / "scan-private.py")
+        cls.m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.m)
+
+    def test_repo_test_fixtures_are_clean_and_counted_as_skipped(self):
+        for rel in ("tests/install_test.py", "tests/scan_test.py", "tests/t3listen.test.js"):
+            skipped = []
+            self.assertEqual(self.m.scan([ROOT / rel], [], skipped), [], rel)
+            self.assertTrue(skipped, f"{rel} should contain intentional fixtures")
+
+    def test_the_same_value_outside_its_test_file_is_still_a_leak(self):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="t3scan-fixture-")); f = tmp / "notes.md"
+        f.write_text("/Users/other\nsk-" + "scheduler-retry-backoff-logic\n", encoding="utf-8")
+        self.assertEqual(len(self.m.scan([f], [])), 2)
+
+    def test_a_copy_of_a_test_file_outside_the_repo_is_still_scanned(self):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="t3scan-fixture-copy-")); f = tmp / "scan_test.py"
+        shutil.copyfile(ROOT / "tests" / "scan_test.py", f)
+        self.assertTrue(self.m.scan([f], []), "fixtures are allowed only in their repo path")
+
+    def test_the_allowlist_is_exact_and_cannot_hide_a_new_value(self):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="t3scan-fixture-new-")); f = tmp / "x.md"
+        f.write_text("/Users/other\n/Users/" + "mallory\n", encoding="utf-8")
+        with mock.patch.object(self.m, "fixture_key", return_value="tests/scan_test.py"):
+            skipped = []
+            hits = self.m.scan([f], [], skipped)
+        self.assertEqual(len(skipped), 1, skipped)
+        self.assertEqual(len(hits), 1, hits)
+        self.assertIn("/Users/" + "mallory", hits[0])
 
 
 if __name__ == "__main__":
