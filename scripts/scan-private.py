@@ -65,7 +65,7 @@ def fixture_key(f):
     try:
         return f.resolve().relative_to(ROOT).as_posix()
     except (OSError, ValueError):
-        return f.as_posix()
+        return None  # outside this checkout: never match a repo fixture key, even for a relative path
 
 
 NO_WORDS_WARNING = ("warning: no private words set, so your name and private project names are not checked "

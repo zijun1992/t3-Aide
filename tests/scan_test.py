@@ -121,6 +121,13 @@ class PublicSafetyFixtures(unittest.TestCase):
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="t3scan-fixture-copy-")); f = tmp / "scan_test.py"
         shutil.copyfile(ROOT / "tests" / "scan_test.py", f)
         self.assertTrue(self.m.scan([f], []), "fixtures are allowed only in their repo path")
+        (tmp / "tests").mkdir(); shutil.copyfile(ROOT / "tests" / "scan_test.py", tmp / "tests" / "scan_test.py")
+        old = os.getcwd()
+        try:
+            os.chdir(tmp)
+            self.assertTrue(self.m.scan([pathlib.Path("tests/scan_test.py")], []), "a relative path outside the repo is not a fixture key")
+        finally:
+            os.chdir(old)
 
     def test_the_allowlist_is_exact_and_cannot_hide_a_new_value(self):
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="t3scan-fixture-new-")); f = tmp / "x.md"
