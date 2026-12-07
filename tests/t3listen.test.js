@@ -4,9 +4,129 @@ const assert = require("node:assert/strict");
 const path = require("path");
 const l = require(path.join(__dirname, "..", "tools", "t3listen"));
 
-test("Windows logon task retries at one-minute intervals at the scheduler limit", () => {
-  const src = require("node:fs").readFileSync(path.join(__dirname, "..", "tools", "t3listen"), "utf8");
-  assert.match(src, /New-ScheduledTaskSettingsSet[^;]*-RestartCount 255 -RestartInterval \(New-TimeSpan -Minutes 1\)/);
+test("Windows logon task starts the configured Node supervisor and retains scheduler recovery", () => {
+  const node = "D:\\Node 22\\node.exe", dir = "D:\\T3 Tools", script = l.windowsTaskScript(node,
+    [dir + "\\t3listen", "run", "--log", "--approvals", "--allow-remote"], dir, "Example listener", "C:\\Windows");
+  assert.match(script, /New-ScheduledTaskAction -Execute 'C:\\Windows\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe'/);
+  assert.match(script, /New-ScheduledTaskSettingsSet[^;]*-RestartCount 255 -RestartInterval \(New-TimeSpan -Minutes 1\) -MultipleInstances IgnoreNew/);
+  assert.match(script, /New-ScheduledTaskTrigger -AtLogOn/);
+  assert.match(script, /Register-ScheduledTask -TaskName 'Example listener' -Action \$a -Trigger \$t -Settings \$s/);
+  const launch = Buffer.from(script.match(/-EncodedCommand ([\w+/=]+)/)[1], "base64").toString("utf16le");
+  assert.equal(launch, `$ErrorActionPreference='Stop'; & '${node}' '${dir}\\t3listen' 'run' '--log' '--approvals' '--allow-remote' '--supervise' "--task-parent=$PID"; exit $LASTEXITCODE`);
+});
+
+test("Windows hidden action propagates the supervisor exit code to Task Scheduler", { skip: process.platform !== "win32" }, () => {
+  const { spawnSync } = require("node:child_process");
+  // Exercise the real action without registering a scheduled task.
+  const script = l.windowsTaskScript(process.execPath, ["-e", "process.exit(59)", "--"], __dirname, "Unused");
+  const encoded = script.match(/-EncodedCommand ([\w+/=]+)/)[1];
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+    { encoding: "utf8", timeout: 15000, windowsHide: true });
+  assert.equal(result.status, 59, result.error?.message || result.stderr);
+});
+
+test("supervisor retries indefinitely, caps backoff, resets it after ten minutes, and stops after a clean exit", async () => {
+  const signal = new AbortController().signal;
+  const exitCodes = [...Array(260).fill(2), 3, 4, 0];
+  const waits = [], restarts = [];
+  let time = 0, starts = 0;
+  await l.superviseLoop(async () => {
+    starts++;
+    const code = exitCodes.shift();
+    if (code === 3) time += 600000;
+    return code;
+  }, signal, (code, delay) => restarts.push([code, delay]), async (ms) => { waits.push(ms); time += ms; }, () => time);
+  assert.equal(starts, 263);
+  assert.deepEqual(waits.slice(0, 8), [5000, 10000, 20000, 40000, 80000, 160000, 300000, 300000]);
+  assert.ok(waits.slice(6, 260).every((ms) => ms === 300000));
+  assert.deepEqual(restarts.slice(-2), [[3, 5000], [4, 10000]]);
+  assert.equal(waits.length, 262);
+});
+
+test("supervisor cancels a pending restart on an explicit stop", async () => {
+  const stop = new AbortController();
+  let starts = 0;
+  await l.superviseLoop(async () => { starts++; return 1; }, stop.signal, () => {}, async () => {
+    stop.abort();
+    throw stop.signal.reason;
+  });
+  assert.equal(starts, 1);
+});
+
+test("supervisor, live: logs a crash, waits, restarts, and exits after a clean worker", async () => {
+  const fs = require("node:fs"), f = await require("./fake-t3").startFake();
+  try {
+    const script = path.join(f.dir, "t3listen");
+    const source = fs.readFileSync(script, "utf8");
+    fs.writeFileSync(script, source.replace("async function run() {", `async function run() {
+      const marker = path.join(DIR, "test-runs");
+      if (!fs.existsSync(marker)) { fs.writeFileSync(marker, "first\\n"); process.exit(7); }
+      fs.appendFileSync(marker, "second\\n"); return;
+    `));
+    const child = f.start(["--supervise", "--log"]);
+    await f.waitFor(() => child.exitCode !== null, 20000, "supervisor to finish");
+    assert.equal(await child.exited, 0);
+    assert.equal(fs.readFileSync(path.join(f.dir, "test-runs"), "utf8"), "first\nsecond\n");
+    const log = fs.readFileSync(path.join(f.dir, "listen.log"), "utf8");
+    assert.match(log, /LISTENER_RESTART: exit code 7; restarting in 5 seconds/);
+    assert.equal((log.match(/LISTENER_RESTART/g) || []).length, 1);
+  } finally { await f.close(); }
+});
+
+test("supervisor, live: a hard stop also ends the worker", async () => {
+  const fs = require("node:fs"), f = await require("./fake-t3").startFake();
+  let worker;
+  const running = () => { try { return process.kill(worker, 0); } catch (err) { return err.code !== "ESRCH"; } };
+  try {
+    const script = path.join(f.dir, "t3listen");
+    const source = fs.readFileSync(script, "utf8");
+    fs.writeFileSync(script, source.replace("async function run() {", `async function run() {
+      fs.writeFileSync(path.join(DIR, "test-worker-ready"), String(process.pid));
+      setInterval(() => {}, 1000); return;
+    `));
+    const child = f.start(["--supervise"]);
+    await f.waitFor(() => fs.existsSync(path.join(f.dir, "test-worker-ready")), 8000, "worker to start");
+    worker = Number(fs.readFileSync(path.join(f.dir, "test-worker-ready"), "utf8"));
+    assert.ok(worker > 0 && running());
+    child.kill("SIGKILL");
+    await child.exited;
+    await f.waitFor(() => !running(), 8000, "worker to exit");
+  } finally {
+    if (worker && running()) try { process.kill(worker); } catch {}
+    await f.close();
+  }
+});
+
+test("watchdog timeout takes an environment override or a configured number of minutes", () => {
+  assert.equal(l.watchdogTimeout(undefined, {}), 600000);
+  assert.equal(l.watchdogTimeout(2, {}), 120000);
+  assert.equal(l.watchdogTimeout(2, { T3LISTEN_WATCHDOG_MS: "450" }), 450);
+  assert.equal(l.watchdogTimeout(2, { T3LISTEN_WATCHDOG_MS: "-1" }), 120000);
+});
+
+for (const [mode, ms, minimumAttempts] of [["refuse", 1500, 1], ["hang", 1500, 1], ["disconnect", 5000, 2]]) {
+  test(`watchdog, live: T3 in ${mode} mode exits nonzero without a successful connection`, async () => {
+    const f = await require("./fake-t3").startFake({}, { upgradeMode: mode });
+    try {
+      const child = f.start(["--dry-run"], { T3LISTEN_WATCHDOG_MS: String(ms) });
+      await f.waitFor(() => child.exitCode !== null, ms + 5000, "watchdog to end the listener");
+      assert.equal(await child.exited, 1);
+      assert.ok(f.upgrades >= minimumAttempts, `attempted ${f.upgrades} upgrades`);
+      assert.match(f.out, /T3_NO_ACTIVITY: no working T3 connection or received message/);
+      assert.doesNotMatch(f.out, /watching \d+ threads|T3_SILENT|test-fixture/);
+    } finally { await f.close(); }
+  });
+}
+
+test("watchdog, live: T3 heartbeat replies keep the listener alive", async () => {
+  const fakes = require("./fake-t3"), f = await fakes.startFake();
+  try {
+    const child = f.start(["--dry-run"], { T3LISTEN_WATCHDOG_MS: "2000", T3LISTEN_HEARTBEAT_MS: "150" });
+    await f.waitFor(() => /watching 0 threads/.test(f.out), 8000, "working T3 stream");
+    await fakes.sleep(2300);
+    assert.equal(child.exitCode, null);
+    assert.doesNotMatch(f.out, /T3_NO_ACTIVITY/);
+  } finally { await f.close(); }
 });
 
 test("fatal listener exceptions and rejections exit nonzero and redact the payload", async () => {

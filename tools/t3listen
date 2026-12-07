@@ -5,6 +5,7 @@
 // by POSTing JSON to the webhook in listen.json. No polling: it follows T3's live event stream. Needs Node 22+.
 // The webhook URL and headers live only in listen.json next to this script and are never printed.
 const fs = require("fs"), path = require("path"), os = require("os"), crypto = require("crypto"), cp = require("child_process"), vm = require("vm"), net = require("net");
+const { setTimeout: sleepUntil } = require("node:timers/promises");
 const { pickThread, idLike, lookupThread } = (() => { try { return require("./thread-match"); } catch (e) { // same rules as t3ctl; see tools/thread-match.js
   if (e.code !== "MODULE_NOT_FOUND") throw e;
   console.error("TOOLS_INCOMPLETE: thread-match.js must be next to t3listen. Reinstall the tools (t3-install-tools)."); process.exit(1);
@@ -20,6 +21,16 @@ const optv = (f) => { // --key value or --key=value, like t3ctl
   const eq = argv.find((a) => a.startsWith(f + "=")); if (eq !== undefined) return eq.slice(f.length + 1) || undefined;
   const i = argv.indexOf(f); return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[i + 1] : undefined; };
 const DRY = flag("--dry-run"), ONCE = flag("--once"), TOLOG = flag("--log"), VERBOSE = flag("--verbose");
+const supervisorPid = Number(optv("--supervised-worker"));
+if (require.main === module && Number.isInteger(supervisorPid) && supervisorPid > 0 && process.channel) {
+  const stop = () => process.exit(0);
+  process.once("disconnect", stop);
+  process.channel.unref();
+  // A forced Windows termination may leave the inherited pipe open. Also verify
+  // the parent process so a worker can't outlive its supervisor.
+  if (!processAlive(supervisorPid)) stop();
+  setInterval(() => { if (!processAlive(supervisorPid)) stop(); }, 1000).unref();
+}
 function log(...a) {
   const line = `${new Date().toISOString()} ${a.join(" ")}`;
   if (!TOLOG) return console.log(line);
@@ -158,13 +169,18 @@ const ruleHits = (r, projectId, group) => (!r.projects || r.projects.includes(pr
 const botWants = (b, projectId, group) => (!b.only.length || b.only.some((r) => ruleHits(r, projectId, group))) && !b.skip.some((r) => ruleHits(r, projectId, group));
 const routeNames = (routing, projectId, group) => [...(botWants(routing.main, projectId, group) ? ["main"] : []), ...Object.keys(routing.bots).filter((n) => botWants(routing.bots[n], projectId, group))];
 const configRouting = (c) => { try { return compileRouting(c); } catch (err) { die("BAD_LISTEN_CONFIG", `listen.json ${err.message}`); } };
+function watchdogTimeout(minutes, env = process.env) {
+  const valid = (ms) => Number.isInteger(ms) && ms > 0 && ms <= 2147483647;
+  const fromEnv = Number(env.T3LISTEN_WATCHDOG_MS), fromConfig = typeof minutes === "number" ? Math.round(minutes * 60000) : NaN;
+  return valid(fromEnv) ? fromEnv : valid(fromConfig) ? fromConfig : 600000;
+}
 function loadConfig() {
   const c = readJSON(CONF, null);
-  if (!c) { if (DRY) return { machine: os.hostname().replace(/\.local$/, ""), approvals: flag("--approvals"), skipStaleMinutes: staleMinutes(optv("--skip-stale")), filters: null, routing: compileRouting({}), ...reliability({}), ...presenceSettings({}) };
+  if (!c) { if (DRY) return { machine: os.hostname().replace(/\.local$/, ""), approvals: flag("--approvals"), skipStaleMinutes: staleMinutes(optv("--skip-stale")), watchdogMs: watchdogTimeout(), filters: null, routing: compileRouting({}), ...reliability({}), ...presenceSettings({}) };
     die("NO_LISTEN_CONFIG", `no listen.json next to t3listen. Create it with: node "${path.join(DIR, "t3listen")}" setup  (or use --dry-run)`); }
   if (!DRY && !/^https:\/\//.test(c.url || "") && !/^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(c.url || "")) die("BAD_LISTEN_CONFIG", "listen.json url must start with https:// (http only for localhost)");
   return { url: c.url, headers: c.headers || {}, machine: c.machine || os.hostname().replace(/\.local$/, ""), approvals: c.approvals === true || flag("--approvals"),
-    skipStaleMinutes: staleMinutes(c.skipStaleMinutes), filters: configFilters(c.filters), routing: configRouting(c), ...reliability(c), ...configPresence(c) };
+    skipStaleMinutes: staleMinutes(c.skipStaleMinutes), watchdogMs: watchdogTimeout(c.watchdogMinutes), filters: configFilters(c.filters), routing: configRouting(c), ...reliability(c), ...configPresence(c) };
 }
 
 async function readHook(what) { // stdin: line 1 = webhook URL, then "Header-Name: value" lines (stops after an Authorization line, or at a blank line)
@@ -952,7 +968,21 @@ async function quitSilent(last) {
   process.exit(1);
 }
 
-function connect(ep) {
+function watchConnection(ms) {
+  let activity = performance.now();
+  const check = () => {
+    const remaining = ms - (performance.now() - activity);
+    if (remaining <= 0) {
+      log(`T3_NO_ACTIVITY: no working T3 connection or received message for ${ms} ms; exiting so the service can restart`);
+      process.exit(1);
+    }
+    setTimeout(check, Math.ceil(remaining)).unref();
+  };
+  setTimeout(check, ms).unref();
+  return () => { activity = performance.now(); };
+}
+
+function connect(ep, noteActivity) {
   return new Promise((resolve) => {
     const ws = new WebSocket(`${ep.base.replace("http", "ws")}/ws?orchestrationProtocol=2`, { headers: ep.H });
     const gen = ++liveGen;
@@ -967,6 +997,9 @@ function connect(ep) {
     ws.onmessage = (ev) => {
       last = heardAt = Date.now(); let msgs; try { msgs = JSON.parse(ev.data); } catch { return; } if (!Array.isArray(msgs)) msgs = [msgs];
       for (const m of msgs) {
+        if (!m || typeof m._tag !== "string") continue;
+        // A failed upgrade, auth probe or reconnect attempt cannot keep the watchdog alive.
+        noteActivity();
         if (m._tag === "Ping") { ws.send(JSON.stringify({ _tag: "Pong" })); continue; }
         if (m._tag === "Exit" || m._tag === "Defect") { log("T3 ended the stream:", clean(JSON.stringify(m.exit || m)).slice(0, 300)); ws.close(); continue; }
         if (m._tag !== "Chunk") continue;
@@ -1042,12 +1075,13 @@ async function run() {
   if (C.filters && C.filters.ignored.length) log(`listen.json: ${C.filters.ignored.join(", ")} ${C.filters.ignored.length > 1 ? "are not settings" : "is not a setting"} this listener knows; ignored`);
   if (!DRY && S.starts.length > MAX_STARTS_PER_HOUR) reportUnhealthy("restarts", `it started ${S.starts.length} times in the last hour; listen.log there says why`).catch((err) => log("error:", err.message));
   if (ONCE) { const t0 = Date.now(), limit = (+(optv("--timeout")) || 600) * 1000; setInterval(() => { if (delivered > 0) process.exit(0); if (Date.now() - t0 > limit) { log("--once: nothing happened before the timeout"); process.exit(2); } }, 500); }
+  const noteActivity = ONCE ? () => {} : watchConnection(C.watchdogMs);
   let delay = 2000, warned = "";
   for (;;) {
     const ep = endpoint();
     if (!ep) { if (warned !== "nort") log("T3 Code isn't running here; waiting for it"); warned = "nort"; await sleep(30000); continue; }
     if (!ep.token) die("NO_TOKEN", "no `token` file next to t3listen. Ask T3 Tots to issue one first.");
-    const ok = await connect(ep);
+    const ok = await connect(ep, noteActivity);
     if (ok) { delay = 2000; warned = ""; }
     else {
       try { const r = await fetchWithTimeout(`${ep.base}/api/orchestration/threads/t3listen-auth-check`, { headers: ep.H }, fetch, 5000); if (r.status === 401 || r.status === 403) { if (warned !== "tok") log("TOKEN_REJECTED: the T3 Tots token expired or was revoked; ask T3 Tots to reissue it"); warned = "tok"; delay = 300000; } }
@@ -1066,7 +1100,7 @@ const plistPath = () => path.join(HOME, "Library", "LaunchAgents", `${LABEL}.pli
 const unitPath = () => path.join(process.env.XDG_CONFIG_HOME || path.join(HOME, ".config"), "systemd", "user", unitName());
 const startupLnk = () => path.join(process.env.APPDATA || "", "Microsoft", "Windows", "Start Menu", "Programs", "Startup", `${TASK}.lnk`);
 function ps(script) { return sh("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]); }
-const psq = (s) => `'${String(s).replace(/'/g, "''")}'`;
+const psq = (s) => `'${String(s).replace(/['\u2018\u2019]/g, "$&$&")}'`;
 // After a crash or power loss listen.pid stays, and its number may now belong to any other program. Only a process that is
 // really this listener counts as running.
 const askOs = (c, a) => { try { return { ok: true, out: cp.execFileSync(c, a, { encoding: "utf8", timeout: 8000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true }) }; } catch { return { ok: false, out: "" }; } };
@@ -1075,14 +1109,20 @@ const askOs = (c, a) => { try { return { ok: true, out: cp.execFileSync(c, a, { 
 const skillsNote = () => { let v = ""; try { v = fs.readFileSync(path.join(DIR, "VERSION"), "utf8").trim(); } catch {}
   return `NEXT (for the agent that ran this): the T3 Tots skills on the bot must be the same version as these tools${v ? ` (${v})` : ""}. If they are older, update them now ("update T3 Tots", from github.com/Deepusleepy/t3-tots), then do every check in the t3-install-tools skill under "After an update". Skills older than v1.4.31 ignore thread.failed.batch, so failures that arrive together would not reach the user.`; };
 const installedLine = (line) => { console.log(line); console.log(skillsNote()); };
-function pidIsListener(pid, platform = process.platform, exec = askOs, alive = (p) => { try { process.kill(p, 0); return true; } catch (e) { return e.code === "EPERM"; } }) {
+function processAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
+}
+function pidIsListener(pid, platform = process.platform, exec = askOs, alive = processAlive) {
   const r = platform === "win32" ? exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=${+pid}").CommandLine`])
     : exec("ps", ["-p", String(+pid), "-o", "command="]);
   if (!r.ok) return alive(pid); // the OS couldn't be asked (no ps, PowerShell blocked): fall back to "is that pid alive", as before
   return /\bnode[\w.@-]*["']?\s.*t3listen["']?\s*(?:$|["']?(?:run\b|--))/i.test(r.out.trim()); // node running "t3listen", "t3listen run" or "t3listen --log": not an editor, and not a one-off command such as status
 }
 function winProcs() { // node processes running THIS t3listen (never touches other node processes)
-  try { return ps(`Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like ${psq("*" + SELF + "*")} -and $_.CommandLine -like '* run*' } | ForEach-Object { $_.ProcessId }`).split(/\s+/).filter(Boolean).map(Number); } catch { return []; }
+  try {
+    const runArg = `(?:^|\\s)"?run"?(?:\\s|$)`, supervisorArg = `(?:^|\\s)"?--supervise"?(?:\\s|$)`;
+    return ps(`Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like ${psq("*" + SELF + "*")} -and $_.CommandLine -match ${psq(runArg)} } | Sort-Object -Property @{Expression={ $_.CommandLine -match ${psq(supervisorArg)} };Descending=$true} | ForEach-Object { $_.ProcessId }`).split(/\s+/).filter(Boolean).map(Number);
+  } catch { return []; }
 }
 // systemd unit values: ExecStart and Environment are double-quoted with \\ and \" escaped; % is doubled (specifiers) everywhere and $ in
 // ExecStart (variable expansion). WorkingDirectory takes no quotes, so only % is escaped there. A newline can't be written safely: refuse.
@@ -1107,6 +1147,62 @@ function installArgs(self = SELF, extraArgs = extra, env = process.env) {
   if (env.T3_ALLOW_REMOTE === "1" && !args.includes("--allow-remote")) args.push("--allow-remote");
   return args;
 }
+const RESTART_MIN_MS = 5000, RESTART_MAX_MS = 300000, RESTART_RESET_MS = 600000;
+function restartDelay(previous, uptime) {
+  return uptime >= RESTART_RESET_MS ? RESTART_MIN_MS : Math.min(RESTART_MAX_MS, Math.max(RESTART_MIN_MS, previous * 2));
+}
+async function superviseLoop(start, signal, onRestart, wait = (ms) => sleepUntil(ms, undefined, { signal }), now = () => performance.now()) {
+  let delay = 0;
+  while (!signal.aborted) {
+    const started = now();
+    const code = await start();
+    if (code === 0 || signal.aborted) return;
+    delay = restartDelay(delay, now() - started);
+    onRestart(code, delay);
+    try { await wait(delay); } catch (err) { if (!signal.aborted) throw err; }
+  }
+}
+function supervisedWorker(args, signal) {
+  return new Promise((resolve) => {
+    const child = cp.spawn(process.execPath, [SELF, ...args, `--supervised-worker=${process.pid}`], {
+      windowsHide: true, stdio: ["ignore", "inherit", "inherit", "ipc"],
+    });
+    // On a spawn error, close still fires. Keep exception details out of the restart log.
+    child.once("error", () => {});
+    const stop = () => child.kill();
+    signal.addEventListener("abort", stop, { once: true });
+    child.once("close", (code) => { signal.removeEventListener("abort", stop); resolve(code); });
+  });
+}
+async function supervise() {
+  const stop = new AbortController(), abort = () => stop.abort();
+  for (const s of ["SIGINT", "SIGTERM"]) process.once(s, abort);
+  // Task Scheduler invokes a hidden PowerShell action. Detect a forced stop of that action
+  // even if only its own process is terminated.
+  const taskParent = Number(optv("--task-parent"));
+  const parentWatch = Number.isInteger(taskParent) && taskParent > 0
+    ? setInterval(() => { if (!processAlive(taskParent)) abort(); }, 1000).unref() : null;
+  if (parentWatch && !processAlive(taskParent)) abort();
+  const args = argv.filter((a) => a !== "--supervise" && !a.startsWith("--task-parent="));
+  try {
+    await superviseLoop(() => supervisedWorker(args, stop.signal), stop.signal, (code, delay) => {
+      const reason = Number.isInteger(code) && code > 0 ? `exit code ${code}` : "unexpected termination";
+      log(`LISTENER_RESTART: ${reason}; restarting in ${delay / 1000} seconds`);
+    });
+  } finally {
+    clearInterval(parentWatch);
+    for (const s of ["SIGINT", "SIGTERM"]) process.removeListener(s, abort);
+  }
+}
+function windowsTaskScript(node, args, dir, task, systemRoot = process.env.SystemRoot || "C:\\Windows") {
+  // conhost --headless discards the application's exit code. Run a hidden PowerShell
+  // action that passes the supervisor's status to Task Scheduler.
+  const powershell = path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const launch = `$ErrorActionPreference='Stop'; & ${[node, ...args, "--supervise"].map(psq).join(" ")} "--task-parent=$PID"; exit $LASTEXITCODE`;
+  const encoded = Buffer.from(launch, "utf16le").toString("base64");
+  const action = `New-ScheduledTaskAction -Execute ${psq(powershell)} -Argument ${psq("-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encoded)} -WorkingDirectory ${psq(dir)}`;
+  return `$ErrorActionPreference='Stop'; $a=${action}; $t=New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\\$env:USERNAME"; $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 255 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; $p=New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\\$env:USERNAME" -LogonType Interactive -RunLevel Limited; if (Get-ScheduledTask -TaskName ${psq(task)} -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName ${psq(task)} }; Register-ScheduledTask -TaskName ${psq(task)} -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null`;
+}
 function install() {
   if (!fs.existsSync(CONF) && !extra.includes("--dry-run")) die("NO_LISTEN_CONFIG", `run setup first: node "${SELF}" setup`);
   const node = stableNode(process.execPath), args = installArgs();
@@ -1120,10 +1216,13 @@ function install() {
     installedLine(`installed: LaunchAgent ${plistPath()} (starts at login, restarts if it crashes; log ${LOG})`);
   } else if (process.platform === "win32") {
     for (const p of winProcs()) try { process.kill(p); } catch {}
-    const action = `New-ScheduledTaskAction -Execute ${psq(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "conhost.exe"))} -Argument ${psq(["--headless", node, ...args].map((a) => `"${a}"`).join(" "))} -WorkingDirectory ${psq(DIR)}`;
     const r = tryRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
-      `$ErrorActionPreference='Stop'; $a=${action}; $t=New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\\$env:USERNAME"; $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 255 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; $p=New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\\$env:USERNAME" -LogonType Interactive -RunLevel Limited; Register-ScheduledTask -TaskName ${psq(TASK)} -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null; Start-ScheduledTask -TaskName ${psq(TASK)}`]);
-    if (r.ok) { installedLine(`installed: Task Scheduler task "${TASK}" (runs hidden at logon; log ${LOG})`); return; }
+      windowsTaskScript(node, args, DIR, TASK)]);
+    if (r.ok) {
+      fs.rmSync(startupLnk(), { force: true });
+      ps(`$ErrorActionPreference='Stop'; Start-ScheduledTask -TaskName ${psq(TASK)}`);
+      installedLine(`installed: Task Scheduler task "${TASK}" (runs hidden at logon; log ${LOG})`); return;
+    }
     // no permission for a logon task: fall back to a hidden Startup-folder shortcut
     ps(`$w=New-Object -ComObject WScript.Shell; $l=$w.CreateShortcut(${psq(startupLnk())}); $l.TargetPath=${psq(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "conhost.exe"))}; $l.Arguments=${psq(["--headless", node, ...args].map((a) => `"${a}"`).join(" "))}; $l.WorkingDirectory=${psq(DIR)}; $l.WindowStyle=7; $l.Save(); Start-Process -WindowStyle Hidden -FilePath $l.TargetPath -ArgumentList $l.Arguments -WorkingDirectory ${psq(DIR)}`);
     installedLine(`installed: Startup shortcut "${startupLnk()}" (Task Scheduler said: ${r.out.trim().split("\n")[0].slice(0, 160)}); log ${LOG}`);
@@ -1298,5 +1397,5 @@ t3listen bot add <name> [--project p]... [--events a,b] [--everything] [--replac
 t3listen subscribe|unsubscribe <bot|main> [--project p]... [--events a,b]   change what a bot gets; events: questions, approvals, finished, cancelled, failed
 t3listen preview-finish --thread id|title   print the run-end event for a thread's latest ended run (sends nothing)
 t3listen install [--approvals] | uninstall | status   start at login (macOS LaunchAgent, Windows logon task, Linux systemd --user). T3_ALLOW_REMOTE=1 at install time is saved as --allow-remote`;
-if (require.main !== module) module.exports = { fetchWithTimeout, skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, staleClosing, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
-else ({ run, setup, test, bots: botsCmd, bot: botCmd, subscribe: () => subscribeCmd(false), unsubscribe: () => subscribeCmd(true), "preview-finish": previewFinish, install: async () => install(), uninstall: async () => uninstall(), status: async () => status() }[cmd] || (async () => console.log(USAGE)))().catch((e) => { console.error("error:", e.message); process.exit(1); });
+if (require.main !== module) module.exports = { superviseLoop, windowsTaskScript, watchdogTimeout, fetchWithTimeout, skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, staleClosing, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
+else ({ run: flag("--supervise") ? supervise : run, setup, test, bots: botsCmd, bot: botCmd, subscribe: () => subscribeCmd(false), unsubscribe: () => subscribeCmd(true), "preview-finish": previewFinish, install: async () => install(), uninstall: async () => uninstall(), status: async () => status() }[cmd] || (async () => console.log(USAGE)))().catch((e) => { console.error("error:", e.message); process.exit(1); });

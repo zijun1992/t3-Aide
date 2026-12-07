@@ -27,14 +27,15 @@ function readFrames(state, chunk, onText) {
   }
 }
 
-async function startFake(given = {}) {
+async function startFake(given = {}, { upgradeMode } = {}) {
   const config = { failureWaveSeconds: 0, ...given };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen-fake-"));
   copyTools(dir);
   fs.writeFileSync(path.join(dir, "token"), "test-fixture");
   const posts = [], commands = [], projects = [{ id: "p1", title: "proj" }, { id: "p2", title: "other" }], extraHooks = [], threads = new Map(), projections = new Map(), sockets = new Set(), threadReads = new Map();
   let readDelay = () => 0; // ms to hold a thread read, to stand in for a large thread
-  let hookStatus = () => 200, hits = 0, silent = false; // hookStatus returns a status, or { status, body, headers } for a custom refusal
+  let hookStatus = () => 200, hits = 0, silent = false, upgrades = 0; // hookStatus returns a status, or { status, body, headers } for a custom refusal
+  const stalledUpgrades = new Set();
   const hook = http.createServer((req, res) => {
     let b = ""; req.on("data", (c) => (b += c));
     req.on("end", () => {
@@ -52,8 +53,21 @@ async function startFake(given = {}) {
     res.statusCode = 404; res.end("{}");
   });
   t3.on("upgrade", (req, sock) => {
+    upgrades++;
+    if (upgradeMode === "refuse") { sock.end("HTTP/1.1 503 Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); return; }
+    if (upgradeMode === "hang" || upgradeMode === "disconnect") {
+      stalledUpgrades.add(sock);
+      sock.on("error", () => {});
+      sock.on("close", () => stalledUpgrades.delete(sock));
+      if (upgradeMode === "hang") return;
+    }
     const accept = crypto.createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
     sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    if (upgradeMode === "disconnect") {
+      sock.end(Buffer.from([0x88, 0x02, 0x03, 0xe8]));
+      sock.setTimeout(100, () => sock.destroy());
+      return;
+    }
     const st = { buf: Buffer.alloc(0), sub: null }; sock.on("error", () => {});
     sock.on("close", () => sockets.delete(st));
     st.sock = sock;
@@ -91,6 +105,7 @@ async function startFake(given = {}) {
     dir, posts, commands, threads, projections,
     get out() { return out; },
     get hits() { return hits; },
+    get upgrades() { return upgrades; },
     addHook, hookUrl: () => `http://127.0.0.1:${hook.address().port}/hook`, t3Home: path.join(dir, "t3"),
     writeConfig(extra) { fs.writeFileSync(path.join(dir, "listen.json"), JSON.stringify({ url: `http://127.0.0.1:${hook.address().port}/hook`, headers: {}, machine: "m", ...config, ...extra })); },
     cli(args, input = "") { // run one t3listen command -> { status, stdout, stderr }; async, so this process's stand-in T3 can answer it
@@ -124,6 +139,7 @@ async function startFake(given = {}) {
     },
     async close() {
       await f.stop(); for (const s of sockets) s.sock.destroy();
+      for (const s of stalledUpgrades) s.destroy();
       hook.closeAllConnections(); t3.closeAllConnections(); for (const h of extraHooks) h.srv.closeAllConnections();
       await Promise.all([new Promise((r) => hook.close(r)), new Promise((r) => t3.close(r)), ...extraHooks.map((h) => new Promise((r) => h.srv.close(r)))]);
       fs.rmSync(dir, { recursive: true, force: true });
