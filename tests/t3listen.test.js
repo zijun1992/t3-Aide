@@ -30,6 +30,29 @@ test("fatal listener exceptions and rejections exit nonzero and redact the paylo
   } finally { await f.close(); }
 });
 
+test("listener HTTP deadlines abort response bodies and keep webhook timeouts retryable", async () => {
+  const http = require("node:http");
+  const server = http.createServer((req, res) => {
+    res.writeHead(req.method === "POST" ? 503 : 200);
+    res.write("incomplete");
+  });
+  const saved = process.env.T3LISTEN_FETCH_TIMEOUT_MS;
+  process.env.T3LISTEN_FETCH_TIMEOUT_MS = "250";
+  try {
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${server.address().port}/`;
+    const response = await l.fetchWithTimeout(url);
+    await assert.rejects(response.text(), { name: "TimeoutError" });
+    const result = await l.post({ event: "test" }, { config: { url }, state: { sent: {} } });
+    assert.deepEqual(result, { ok: false, status: 0, body: "TimeoutError", retry: true, timedOut: true });
+  } finally {
+    if (saved === undefined) delete process.env.T3LISTEN_FETCH_TIMEOUT_MS;
+    else process.env.T3LISTEN_FETCH_TIMEOUT_MS = saved;
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test("pickThread: same rules as t3ctl (8+ character prefix, exact title, AMBIGUOUS, NOT_FOUND)", () => {
   const t3ctl = require(path.join(__dirname, "..", "tools", "t3ctl"));
   const ts = [{ id: "aaaa1111-0000", title: "Snig PR review", updatedAt: "2026-01-01T00:00:00Z" }, { id: "aaaa2222-0000", title: "Snig fixes", updatedAt: "2026-01-03T00:00:00Z" },

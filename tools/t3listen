@@ -38,6 +38,11 @@ if (require.main === module) {
 const die = (code, msg) => { console.error(`${code}: ${msg}`); process.exit(1); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const readJSON = (f, d) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return d; } };
+function fetchWithTimeout(url, options, send = fetch, defaultMs = 20000) {
+  const ms = Number(process.env.T3LISTEN_FETCH_TIMEOUT_MS);
+  const signal = AbortSignal.timeout(Number.isInteger(ms) && ms > 0 && ms <= 2147483647 ? ms : defaultMs);
+  return send(url, { ...options, signal });
+}
 
 // ---------- config ----------
 // minutes after which an old request is skipped at startup; missing or unreadable means the documented 1440 (a day), 0 turns it off
@@ -220,7 +225,7 @@ function endpoint() {
   return { base, H: { Authorization: "Bearer " + token, "x-t3-orchestration-protocol": "2" }, token };
 }
 async function threadSnap(ep, id) {
-  const r = await fetch(`${ep.base}/api/orchestration/threads/${encodeURIComponent(id)}`, { headers: ep.H });
+  const r = await fetchWithTimeout(`${ep.base}/api/orchestration/threads/${encodeURIComponent(id)}`, { headers: ep.H });
   if (r.status === 404) return null; if (!r.ok) throw new Error(`thread fetch HTTP ${r.status}`); return (await r.json()).projection;
 }
 
@@ -334,9 +339,9 @@ async function post(e, { presence = livePresence, send = fetch, config = C, stat
       || (config.suppressWhileActive && PRESENT_EVENTS.has(e.event) && presentInT3(presence(), config.activeIdleSeconds))) return { ok: true, suppressed: true };
 
   try {
-    const r = await send(config.url, { method: "POST", headers: { "content-type": "application/json", "user-agent": "t3listen", ...config.headers }, body: JSON.stringify(e), signal: AbortSignal.timeout(20000) });
-    if (r.ok) return { ok: true, status: r.status };
-    let body = ""; try { body = await r.text(); } catch {}
+    const r = await fetchWithTimeout(config.url, { method: "POST", headers: { "content-type": "application/json", "user-agent": "t3listen", ...config.headers }, body: JSON.stringify(e) }, send);
+    if (r.ok) { r.body?.cancel().catch(() => {}); return { ok: true, status: r.status }; }
+    let body = ""; try { body = await r.text(); } catch (err) { if (err.name === "TimeoutError" || err.name === "AbortError") throw err; }
     return { ok: false, status: r.status, body: redact(body), retry: RETRYABLE(r.status, body), pauseMs: rateLimitPause(r.status, body, r.headers ? r.headers.get("retry-after") : null), timedOut: r.status === 504 };
   } catch (err) { return { ok: false, status: 0, body: (err.cause && err.cause.code) || err.name, retry: true, timedOut: err.name === "TimeoutError" || err.name === "AbortError" }; }
 }
@@ -841,7 +846,7 @@ async function armResume(ep, threadId, run) { // -> { usageLimit, autoResumeSet,
   let t = null;
   for (let i = 0; i < 3 && !shellReadyToArm(t); i++) {
     if (i) await sleep(1500);
-    try { const r = await fetch(`${ep.base}/api/orchestration/shell`, { headers: ep.H }); const sh = r.ok ? await r.json() : {}; for (const p of sh.projects || []) if (!meta.projects.has(p.id)) meta.projects.set(p.id, p.title); t = (sh.threads || []).find((x) => x.id === threadId) || null; } catch {}
+    try { const r = await fetchWithTimeout(`${ep.base}/api/orchestration/shell`, { headers: ep.H }); const sh = r.ok ? await r.json() : {}; for (const p of sh.projects || []) if (!meta.projects.has(p.id)) meta.projects.set(p.id, p.title); t = (sh.threads || []).find((x) => x.id === threadId) || null; } catch {}
   }
   const fields = usageLimitFields(t, run);
   if (!fields) return null; // not a usage-limit stop
@@ -1045,7 +1050,7 @@ async function run() {
     const ok = await connect(ep);
     if (ok) { delay = 2000; warned = ""; }
     else {
-      try { const r = await fetch(`${ep.base}/api/orchestration/threads/t3listen-auth-check`, { headers: ep.H, signal: AbortSignal.timeout(5000) }); if (r.status === 401 || r.status === 403) { if (warned !== "tok") log("TOKEN_REJECTED: the T3 Tots token expired or was revoked; ask T3 Tots to reissue it"); warned = "tok"; delay = 300000; } }
+      try { const r = await fetchWithTimeout(`${ep.base}/api/orchestration/threads/t3listen-auth-check`, { headers: ep.H }, fetch, 5000); if (r.status === 401 || r.status === 403) { if (warned !== "tok") log("TOKEN_REJECTED: the T3 Tots token expired or was revoked; ask T3 Tots to reissue it"); warned = "tok"; delay = 300000; } }
       catch { if (warned !== "down") log(`can't reach T3 at ${ep.base}; retrying`); warned = "down"; }
     }
     await sleep(delay); delay = Math.min(delay * 2, 60000);
@@ -1183,7 +1188,7 @@ function status() {
 const optAll = (f) => argv.flatMap((a, i) => (a === f && argv[i + 1] !== undefined ? [argv[i + 1]] : a.startsWith(f + "=") ? [a.slice(f.length + 1)] : []));
 async function t3Projects() { // -> [{ id, title }] from the running T3, or null when it can't be asked
   const ep = endpoint(); if (!ep || !ep.token) return null;
-  try { const r = await fetch(`${ep.base}/api/orchestration/shell`, { headers: ep.H, signal: AbortSignal.timeout(8000) }); if (!r.ok) return null; return ((await r.json()).projects || []).map((x) => ({ id: x.id, title: x.title })); } catch { return null; }
+  try { const r = await fetchWithTimeout(`${ep.base}/api/orchestration/shell`, { headers: ep.H }, fetch, 8000); if (!r.ok) return null; return ((await r.json()).projects || []).map((x) => ({ id: x.id, title: x.title })); } catch { return null; }
 }
 function projectRef(q, projects) { // a project named by title or id -> { id, title }; the id is what is matched, so a rename changes nothing
   if (!projects) die("T3_NOT_REACHABLE", "T3 Code must be running here to look a project up; start it and try again");
@@ -1254,7 +1259,7 @@ async function test() {
 async function previewFinish() { // print the run-end event the listener would send for a thread's latest ended run; posts nothing, saves nothing
   C = loadConfig(); const q = optv("--thread"); if (!q) die("USAGE", "preview-finish --thread <thread id or title>");
   const ep = endpoint(); if (!ep) die("NO_T3", "T3 Code isn't running here");
-  let sh = {}; try { const r = await fetch(`${ep.base}/api/orchestration/shell`, { headers: ep.H }); sh = r.ok ? await r.json() : {}; } catch {}
+  let sh = {}; try { const r = await fetchWithTimeout(`${ep.base}/api/orchestration/shell`, { headers: ep.H }); sh = r.ok ? await r.json() : {}; } catch {}
   for (const pr of sh.projects || []) meta.projects.set(pr.id, pr.title); // so the preview names the project
   // live + archived (tools/thread-match.js, same as t3ctl). NOT_FOUND on an id-like query still asks T3 directly.
   // A failed archived-list read is included in that NOT_FOUND, same wording as t3ctl.
@@ -1293,5 +1298,5 @@ t3listen bot add <name> [--project p]... [--events a,b] [--everything] [--replac
 t3listen subscribe|unsubscribe <bot|main> [--project p]... [--events a,b]   change what a bot gets; events: questions, approvals, finished, cancelled, failed
 t3listen preview-finish --thread id|title   print the run-end event for a thread's latest ended run (sends nothing)
 t3listen install [--approvals] | uninstall | status   start at login (macOS LaunchAgent, Windows logon task, Linux systemd --user). T3_ALLOW_REMOTE=1 at install time is saved as --allow-remote`;
-if (require.main !== module) module.exports = { skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, staleClosing, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
+if (require.main !== module) module.exports = { fetchWithTimeout, skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, staleClosing, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
 else ({ run, setup, test, bots: botsCmd, bot: botCmd, subscribe: () => subscribeCmd(false), unsubscribe: () => subscribeCmd(true), "preview-finish": previewFinish, install: async () => install(), uninstall: async () => uninstall(), status: async () => status() }[cmd] || (async () => console.log(USAGE)))().catch((e) => { console.error("error:", e.message); process.exit(1); });

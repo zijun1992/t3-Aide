@@ -70,6 +70,8 @@ Then ask the agent to set up T3 Tots. It follows [AGENTS.md](AGENTS.md) (hash-ch
 
 When T3 stops answering on an open connection (after a T3 restart the socket can stay half-open, and Node's WebSocket then never finishes closing), the listener exits with code 1 within about two minutes. The macOS LaunchAgent and the Linux systemd unit start a fresh one, and its catch-up reports what ended meanwhile. The Windows logon task retries every minute up to 255 times (the Task Scheduler limit). A Windows Startup shortcut launches it once per sign-in. That exit, or more than 3 starts in an hour, posts one `listener.unhealthy` event to the main bot, at most once an hour. `node t3listen status` shows `last alive`, the last message from T3, and the starts in the last hour.
 
+The listener allows 20 seconds for HTTP requests, with shorter defaults for its token probe (5 seconds) and setup project lookup (8 seconds). Set `T3LISTEN_FETCH_TIMEOUT_MS` in the listener process environment to override those deadlines. Webhook timeouts enter the existing delivery retry policy.
+
 Setup, events, approvals, and autoresume: [t3-phone-answers](skills/t3-phone-answers/SKILL.md). Who may answer: [t3-tots-rules "Decisions"](skills/t3-tots-rules/SKILL.md).
 
 Every event starts a new bot run, so what that run reads is kept small. The routine's own prompt (about 2,000 characters) handles finishes, failures, summaries and closes without reading any file. A question or approval adds one small skill, [t3-event](skills/t3-event/SKILL.md) (about 5,400 characters). Before v1.4.33 every event read two skills, about 48,000 characters. A routine set up before v1.4.33 keeps working with its old prompt; "update T3 Tots" replaces the prompt, or say "update the phone answers routine".
