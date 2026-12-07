@@ -13,7 +13,7 @@ A skill's dest is relative to the agent's skills folder (see `t3ctl skills`).
 import hashlib, json, pathlib, re, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-REPO = "Deepusleepy/t3-tots"
+REPO = "zijun1992/t3-Aide"
 SAFE_REL = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 
 

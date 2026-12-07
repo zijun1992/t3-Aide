@@ -1,8 +1,8 @@
 {
  "name": "t3-tots",
  "version": "v1.5.2-aide.1",
- "repo": "https://github.com/Deepusleepy/t3-tots",
- "raw_base": "https://raw.githubusercontent.com/Deepusleepy/t3-tots/v1.5.2-aide.1/",
+ "repo": "https://github.com/zijun1992/t3-Aide",
+ "raw_base": "https://raw.githubusercontent.com/zijun1992/t3-Aide/v1.5.2-aide.1/",
  "requires": {
   "python": ">=3.8",
   "node": ">=22 (t3ctl, t3listen), >=18 (export.js, survey.js)"
@@ -108,8 +108,8 @@
    "path": "tools/t3listen",
    "dest": "t3listen",
    "kind": "tool",
-   "bytes": 130008,
-   "sha256": "33507d2e7ba1ac65d46735bcdb8e440a4ef5f1d3884700483eaa07f084c4e315",
+   "bytes": 130006,
+   "sha256": "4effba47a1d4e84540d429d36a150faa170b8a1b9f21c2181403ccf4988a3330",
    "targets": [
     "macos",
     "linux",
@@ -305,8 +305,8 @@
    "path": "skills/t3-getting-started/SKILL.md",
    "dest": "t3-getting-started/SKILL.md",
    "kind": "skill",
-   "bytes": 16762,
-   "sha256": "aef79be0af3e588cd07e041632b29dba285954996333e4c4e12f48b371efc2c0"
+   "bytes": 16758,
+   "sha256": "0e7b279ef55073126bc26b73e2a8da0773b6ed36c5d7947bfe9457a78247c1ac"
   },
   {
    "path": "skills/t3-handoff/SKILL.md",
@@ -319,8 +319,8 @@
    "path": "skills/t3-install-tools/SKILL.md",
    "dest": "t3-install-tools/SKILL.md",
    "kind": "skill",
-   "bytes": 64691,
-   "sha256": "cf5bf413de9c35fc8f21d154ac7b953da6ffff4031378f26a1e5eccdd1b2ab42"
+   "bytes": 64710,
+   "sha256": "69d767681a74fce9e234ef70dc83da4dd5aac94ab2220277c7fd973844c2d073"
   },
   {
    "path": "skills/t3-new-thread/SKILL.md",

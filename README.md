@@ -44,8 +44,8 @@ Install from a release tag, not from `main`. Every file is checked against that 
 **Other agents** (Claude Code, Codex, Cursor, Hermes). Download a release or clone the tag, then install the skills:
 
 ```sh
-gh release download -R Deepusleepy/t3-tots --archive tar.gz
-tar xzf t3-tots-*.tar.gz && cd t3-tots-*/
+gh release download -R zijun1992/t3-Aide --archive tar.gz
+tar xzf t3-Aide-*.tar.gz && cd t3-Aide-*/
 python3 tools/t3node.py t3ctl skills install --to ~/.claude/skills --dry-run
 python3 tools/t3node.py t3ctl skills install --to ~/.claude/skills
 ```
@@ -53,13 +53,13 @@ python3 tools/t3node.py t3ctl skills install --to ~/.claude/skills
 Clone the same tag:
 
 ```sh
-git clone --branch <tag> --depth 1 https://github.com/Deepusleepy/t3-tots.git
-cd t3-tots
+git clone --branch <tag> --depth 1 https://github.com/zijun1992/t3-Aide.git
+cd t3-Aide
 python3 tools/t3node.py t3ctl skills install --to ~/.claude/skills --dry-run
 python3 tools/t3node.py t3ctl skills install --to ~/.claude/skills
 ```
 
-Windows: `gh release download -R Deepusleepy/t3-tots --archive zip`, expand, then run `py -3 tools/t3node.py t3ctl skills install --to "$env:USERPROFILE\.claude\skills"` from the unpacked folder.
+Windows: `gh release download -R zijun1992/t3-Aide --archive zip`, expand, then run `py -3 tools/t3node.py t3ctl skills install --to "$env:USERPROFILE\.claude\skills"` from the unpacked folder.
 
 Skill folders: Claude Code `~/.claude/skills`, Codex `~/.agents/skills`, Cursor `~/.cursor/skills`, Hermes `~/.hermes/skills` (same paths under `%USERPROFILE%` on Windows). Install into one folder only. Cursor also loads the other three, so a second copy is listed twice.
 

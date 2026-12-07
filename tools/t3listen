@@ -1107,7 +1107,7 @@ const askOs = (c, a) => { try { return { ok: true, out: cp.execFileSync(c, a, { 
 // An update run by an older skill restarts the listener with this command and reads what it prints, so this is where a
 // bot whose skills are older than the tools learns that they must match.
 const skillsNote = () => { let v = ""; try { v = fs.readFileSync(path.join(DIR, "VERSION"), "utf8").trim(); } catch {}
-  return `NEXT (for the agent that ran this): the T3 Tots skills on the bot must be the same version as these tools${v ? ` (${v})` : ""}. If they are older, update them now ("update T3 Tots", from github.com/Deepusleepy/t3-tots), then do every check in the t3-install-tools skill under "After an update". Skills older than v1.4.31 ignore thread.failed.batch, so failures that arrive together would not reach the user.`; };
+  return `NEXT (for the agent that ran this): the T3 Tots skills on the bot must be the same version as these tools${v ? ` (${v})` : ""}. If they are older, update them now ("update T3 Tots", from github.com/zijun1992/t3-Aide), then do every check in the t3-install-tools skill under "After an update". Skills older than v1.4.31 ignore thread.failed.batch, so failures that arrive together would not reach the user.`; };
 const installedLine = (line) => { console.log(line); console.log(skillsNote()); };
 function processAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }

@@ -110,8 +110,8 @@ class Fetcher(unittest.TestCase):
                          "t3-install-tools pins differ from manifest.json: re-pin the fetcher, then run scripts/sync-skills")
         started = (ROOT / "skills" / "t3-getting-started" / "SKILL.md").read_text(encoding="utf-8")
         self.assertTrue(started.isascii(), "t3-getting-started must stay ASCII (no em dashes)")
-        url = f"https://raw.githubusercontent.com/Deepusleepy/t3-tots/{pin}/assets/avatar.png"
-        fallback = "https://raw.githubusercontent.com/Deepusleepy/t3-tots/v1.4.34/assets/avatar.png"
+        url = f"https://raw.githubusercontent.com/zijun1992/t3-Aide/{pin}/assets/avatar.png"
+        fallback = "https://raw.githubusercontent.com/zijun1992/t3-Aide/v1.4.34/assets/avatar.png"
         self.assertIn(url, started, "t3-getting-started must try the pinned-release avatar first")
         self.assertIn(fallback, started)
         if url != fallback:
@@ -511,7 +511,7 @@ class SkillSync(unittest.TestCase):
     def stub(self, sid, tag=None, extra=""):  # the placeholder a template before v1.4.34 shipped, as the importing bot stores it
         tag = tag or self.ver
         return self.header(sid, f"Follow t3-tots-rules.\n\nFull skill (pinned release {tag}): "
-                           f"https://raw.githubusercontent.com/Deepusleepy/t3-tots/{tag}/skills/{sid}/SKILL.md\nFetch and follow it before running any step not shown here.\n{extra}")
+                           f"https://raw.githubusercontent.com/zijun1992/t3-Aide/{tag}/skills/{sid}/SKILL.md\nFetch and follow it before running any step not shown here.\n{extra}")
 
     def put(self, n, t):
         (self.live / n / "SKILL.md").write_bytes(t.encode("utf-8"))
@@ -691,7 +691,7 @@ class SkillSync(unittest.TestCase):
     def test_only_the_exact_template_text_is_a_placeholder_so_one_the_owner_added_to_is_asked_about(self):
         for n in ("t3-digest", "t3-waiting", "t3-usage"): self.put(n, self.now[n])
         self.put("t3-status", self.stub("t3-status", "v1.4.30"))                                        # an older template's placeholder
-        self.put("t3-watch", self.header("t3-watch", "Follow t3-tots-rules.\n\nFull skill: skills/t3-watch/SKILL.md in github.com/Deepusleepy/t3-tots release v1.4.28.\n"))
+        self.put("t3-watch", self.header("t3-watch", "Follow t3-tots-rules.\n\nFull skill: skills/t3-watch/SKILL.md in github.com/zijun1992/t3-Aide release v1.4.28.\n"))
         self.put("t3-usage", self.stub("t3-usage", extra="MY RULE: always answer in Spanish.\n"))         # the owner added a line to theirs
         self.put("t3-sync", self.stub("t3-update"))                                                     # it names another skill
         self.put("t3-templates", "---\nname: t3-templates\ndescription: Mine.\n---\nMy own short version. See skills/t3-templates/SKILL.md.\n")
@@ -824,7 +824,7 @@ class SkillSync(unittest.TestCase):
         self.release(self.tmp / "next", "v9.9.9", dict(self.now))
         self.skills("--write", tag="v9.9.9", src=self.tmp / "next")
         body = json.loads((self.sync / "v9.9.9" / "t3-install-tools.json").read_text())["body"]
-        self.assertIn('Remember PIN = "local-only".', body); self.assertIn('REPO = "Deepusleepy/t3-tots"; PIN = "v9.9.9"', body)
+        self.assertIn('Remember PIN = "local-only".', body); self.assertIn('REPO = "zijun1992/t3-Aide"; PIN = "v9.9.9"', body)
 
     def test_the_placeholder_hint_names_the_installed_release_not_a_newer_one_being_checked(self):
         box = self.tmp / "box"; box.mkdir(); (box / "VERSION").write_text(self.ver + "\n")
