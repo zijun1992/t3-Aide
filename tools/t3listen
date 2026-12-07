@@ -670,6 +670,11 @@ const known = new Map(); // threadId -> pendingRuntimeRequest.id last seen (null
 const meta = { projects: new Map(), threads: new Map() };
 const wanted = (r) => r.status === "pending" && !SKIP_KINDS.has(r.kind) && (r.kind === "user_input" || C.approvals) && (r.responseCapability || {}).type !== "not_resumable";
 
+// A request.resolved that could not be delivered stays in listen-state.json as `closing` and is resent at every restart or
+// reconnect. Without an age limit, a webhook that was down or rejecting for days gets the whole backlog in one burst the next
+// time T3 restarts. closedAt is stamped when the first delivery fails; entries from before that field fall back to `at`
+// (when the question opened). skipStaleMinutes (0 = off) is the same limit request.opened already uses.
+const staleClosing = (s, now = Date.now(), staleMin = 1440) => !!(s && s.closing && staleMin > 0 && Number.isFinite(s.closedAt || s.at) && now - (s.closedAt || s.at) > staleMin * 60000);
 // Requests T3 named that its thread data hasn't shown after several looks: request id -> { looks, timer }. A thread waiting on a
 // question sends no further update, so each is looked at again every LAG_LOOK_MS, for about ten minutes.
 const lagging = new Map(), LAG_LOOKS = 40;
@@ -709,8 +714,9 @@ async function reconcile(ep, threadId, opts = {}) {
     if (s.threadId !== threadId || open.some((r) => r.id === id)) continue;
     const r = all.find((x) => x.id === id);
     if (s.closing && !opts.startup) continue; // already queued for retry
+    if (opts.startup && staleClosing(s, Date.now(), C.skipStaleMinutes)) { delete S.sent[id]; saveState(); log(`request.resolved ${String(id).slice(-12)} was undelivered for more than ${C.skipStaleMinutes} minutes; dropped, not resent`); continue; }
     if (!s.skipped && !filterSkip(C.filters, "request.resolved") && !(await deliver({ event: "request.resolved", ...base, requestId: id, kind: r ? r.kind : "user_input", status: opts.gone || (r ? r.status : "gone"), answeredHere: answeredHere(id),
-      ...(r && r.answers ? { answers: r.answers } : {}), ...(r && r.decision ? { decision: r.decision } : {}), resolvedAt: (r && r.resolvedAt) || new Date().toISOString() }))) { s.closing = true; saveState(); continue; } // kept so a restart resends it
+      ...(r && r.answers ? { answers: r.answers } : {}), ...(r && r.decision ? { decision: r.decision } : {}), resolvedAt: (r && r.resolvedAt) || (s.closedAt ? new Date(s.closedAt).toISOString() : new Date().toISOString()) }))) { s.closing = true; s.closedAt = s.closedAt || Date.now(); saveState(); continue; } // kept so a restart resends it
     delete S.sent[id]; saveState();
   }
 }
@@ -1247,5 +1253,5 @@ t3listen bot add <name> [--project p]... [--events a,b] [--everything] [--replac
 t3listen subscribe|unsubscribe <bot|main> [--project p]... [--events a,b]   change what a bot gets; events: questions, approvals, finished, cancelled, failed
 t3listen preview-finish --thread id|title   print the run-end event for a thread's latest ended run (sends nothing)
 t3listen install [--approvals] | uninstall | status   start at login (macOS LaunchAgent, Windows logon task, Linux systemd --user). T3_ALLOW_REMOTE=1 at install time is saved as --allow-remote`;
-if (require.main !== module) module.exports = { skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
+if (require.main !== module) module.exports = { skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, staleClosing, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
 else ({ run, setup, test, bots: botsCmd, bot: botCmd, subscribe: () => subscribeCmd(false), unsubscribe: () => subscribeCmd(true), "preview-finish": previewFinish, install: async () => install(), uninstall: async () => uninstall(), status: async () => status() }[cmd] || (async () => console.log(USAGE)))().catch((e) => { console.error("error:", e.message); process.exit(1); });

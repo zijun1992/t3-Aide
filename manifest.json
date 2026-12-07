@@ -94,8 +94,8 @@
    "path": "tools/t3listen",
    "dest": "t3listen",
    "kind": "tool",
-   "bytes": 119840,
-   "sha256": "245e92f3ae1a780df9b39204523e0e9e7ff0bca3317a90560e4a577b113d9f77",
+   "bytes": 120859,
+   "sha256": "40c4b990663d5adc664f1309fb57f24907894ed4658ea3764e62b7631dc0d359",
    "targets": [
     "macos",
     "linux",

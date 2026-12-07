@@ -1662,3 +1662,15 @@ test("install: its output tells an agent on older skills that skills and tools m
   const src = require("fs").readFileSync(path.join(__dirname, "..", "tools", "t3listen"), "utf8");
   assert.equal((src.match(/installedLine\(`installed: /g) || []).length, 4, "every way install can succeed prints it");
 });
+
+test("staleClosing: a closing request.resolved older than skipStaleMinutes is dropped at startup; fresh, open and unstamped-but-recent ones are kept", () => {
+  const now = Date.parse("2026-12-03T17:30:00Z"), day = 24 * 3600e3;
+  assert.equal(l.staleClosing({ closing: true, closedAt: now - 2 * day }, now, 1440), true); // failed two days ago
+  assert.equal(l.staleClosing({ closing: true, at: now - 20 * day }, now, 1440), true); // old state file with no closedAt: falls back to when the question opened
+  assert.equal(l.staleClosing({ closing: true, closedAt: now - 3600e3 }, now, 1440), false); // failed an hour ago: still resent
+  assert.equal(l.staleClosing({ closing: true, at: now - 20 * day, closedAt: now - 3600e3 }, now, 1440), false); // closedAt wins over at
+  assert.equal(l.staleClosing({ threadId: "t", delivered: false, at: now - 20 * day }, now, 1440), false); // not closing: request.opened path owns it
+  assert.equal(l.staleClosing({ closing: true, closedAt: now - 20 * day }, now, 0), false); // skipStaleMinutes 0 turns the limit off
+  assert.equal(l.staleClosing({ closing: true }, now, 1440), false); // no timestamp at all: keep, never guess
+  assert.equal(l.staleClosing(undefined, now, 1440), false);
+});
