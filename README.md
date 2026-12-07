@@ -1,6 +1,6 @@
 # T3 Tots
 
-t3-Aide, based on Deepusleepy/t3-tots (MIT). This branch carries the `v1.5.2-aide.1` version marker for review.
+t3-Aide, based on Deepusleepy/t3-tots (MIT). Current release: `v1.5.2-aide.2`.
 
 Grok Bot / chat companion for [T3 Code](https://github.com/pingdotgg/t3code), with skills and helper tools. Thread status, waiting items, new threads, answers, reports, watches, and updates.
 
