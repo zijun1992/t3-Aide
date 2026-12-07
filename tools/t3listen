@@ -25,6 +25,16 @@ function log(...a) {
   if (!TOLOG) return console.log(line);
   try { if (fs.existsSync(LOG) && fs.statSync(LOG).size > 1e6) fs.renameSync(LOG, LOG + ".1"); appendPrivate(LOG, line + "\n"); } catch {}
 }
+if (require.main === module) {
+  const fatal = (kind) => {
+    // Exception payloads and stacks can include webhook credentials, headers or thread text.
+    const message = `LISTENER_FATAL: ${kind} (details redacted)`;
+    if (TOLOG) log(message);
+    try { fs.writeSync(2, message + "\n"); } finally { process.exit(1); }
+  };
+  process.on("uncaughtException", () => fatal("uncaught exception"));
+  process.on("unhandledRejection", () => fatal("unhandled rejection"));
+}
 const die = (code, msg) => { console.error(`${code}: ${msg}`); process.exit(1); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const readJSON = (f, d) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return d; } };
@@ -917,7 +927,7 @@ setInterval(() => {
 
 // T3 answers each Ping, so three heartbeats of silence mean the connection is dead. On a half-open socket Node's WebSocket
 // stays CLOSING after close() and onclose never fires, so nothing would reconnect. A close that hasn't finished within
-// CLOSE_GRACE_MS ends the process with code 1: launchd, systemd and the Windows logon task (RestartCount 3) start a fresh
+// CLOSE_GRACE_MS ends the process with code 1: launchd, systemd and the Windows logon task start a fresh
 // listener, and its catch-up covers the gap.
 const HEARTBEAT_MS = +process.env.T3LISTEN_HEARTBEAT_MS || 25000, SILENT_MS = 3 * HEARTBEAT_MS, CLOSE_GRACE_MS = Math.min(5000, HEARTBEAT_MS);
 const UNHEALTHY_EVERY_MS = 3600e3, MAX_STARTS_PER_HOUR = 3, startsLastHour = (st, now = Date.now()) => (st.starts || []).filter((t) => t > now - 3600e3);
@@ -1107,7 +1117,7 @@ function install() {
     for (const p of winProcs()) try { process.kill(p); } catch {}
     const action = `New-ScheduledTaskAction -Execute ${psq(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "conhost.exe"))} -Argument ${psq(["--headless", node, ...args].map((a) => `"${a}"`).join(" "))} -WorkingDirectory ${psq(DIR)}`;
     const r = tryRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
-      `$ErrorActionPreference='Stop'; $a=${action}; $t=New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\\$env:USERNAME"; $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; $p=New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\\$env:USERNAME" -LogonType Interactive -RunLevel Limited; Register-ScheduledTask -TaskName ${psq(TASK)} -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null; Start-ScheduledTask -TaskName ${psq(TASK)}`]);
+      `$ErrorActionPreference='Stop'; $a=${action}; $t=New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\\$env:USERNAME"; $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 255 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; $p=New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\\$env:USERNAME" -LogonType Interactive -RunLevel Limited; Register-ScheduledTask -TaskName ${psq(TASK)} -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null; Start-ScheduledTask -TaskName ${psq(TASK)}`]);
     if (r.ok) { installedLine(`installed: Task Scheduler task "${TASK}" (runs hidden at logon; log ${LOG})`); return; }
     // no permission for a logon task: fall back to a hidden Startup-folder shortcut
     ps(`$w=New-Object -ComObject WScript.Shell; $l=$w.CreateShortcut(${psq(startupLnk())}); $l.TargetPath=${psq(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "conhost.exe"))}; $l.Arguments=${psq(["--headless", node, ...args].map((a) => `"${a}"`).join(" "))}; $l.WorkingDirectory=${psq(DIR)}; $l.WindowStyle=7; $l.Save(); Start-Process -WindowStyle Hidden -FilePath $l.TargetPath -ArgumentList $l.Arguments -WorkingDirectory ${psq(DIR)}`);

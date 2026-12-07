@@ -4,6 +4,32 @@ const assert = require("node:assert/strict");
 const path = require("path");
 const l = require(path.join(__dirname, "..", "tools", "t3listen"));
 
+test("Windows logon task retries at one-minute intervals at the scheduler limit", () => {
+  const src = require("node:fs").readFileSync(path.join(__dirname, "..", "tools", "t3listen"), "utf8");
+  assert.match(src, /New-ScheduledTaskSettingsSet[^;]*-RestartCount 255 -RestartInterval \(New-TimeSpan -Minutes 1\)/);
+});
+
+test("fatal listener exceptions and rejections exit nonzero and redact the payload", async () => {
+  const fs = require("node:fs");
+  const f = await require("./fake-t3").startFake();
+  try {
+    const script = path.join(f.dir, "t3listen");
+    const source = fs.readFileSync(script, "utf8");
+    for (const [kind, action] of [
+      ["uncaught exception", 'throw new Error("private fixture value")'],
+      ["unhandled rejection", 'Promise.reject(new Error("private fixture value"))'],
+    ]) {
+      fs.writeFileSync(script, source.replace("async function run() {", `async function run() {\n  setImmediate(() => { ${action}; });\n  return;\n`));
+      const result = await f.cli(["run", "--log"]);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, new RegExp(`LISTENER_FATAL: ${kind}`));
+      const log = fs.readFileSync(path.join(f.dir, "listen.log"), "utf8");
+      assert.match(log, new RegExp(`LISTENER_FATAL: ${kind}`));
+      assert.doesNotMatch(log + result.stderr + result.stdout, /private fixture value/);
+    }
+  } finally { await f.close(); }
+});
+
 test("pickThread: same rules as t3ctl (8+ character prefix, exact title, AMBIGUOUS, NOT_FOUND)", () => {
   const t3ctl = require(path.join(__dirname, "..", "tools", "t3ctl"));
   const ts = [{ id: "aaaa1111-0000", title: "Snig PR review", updatedAt: "2026-01-01T00:00:00Z" }, { id: "aaaa2222-0000", title: "Snig fixes", updatedAt: "2026-01-03T00:00:00Z" },
