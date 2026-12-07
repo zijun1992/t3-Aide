@@ -3,6 +3,7 @@
 Fetcher: pins match this release, tools land flat at their manifest dest, a bad hash installs nothing,
 pre-1.4.0 manifests (no dest) still install. sync-skills: blocks on leaks and bad frontmatter, copies otherwise."""
 import hashlib, json, os, pathlib, re, shutil, stat, subprocess, sys, tempfile, unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SKILL = (ROOT / "skills" / "t3-install-tools" / "SKILL.md").read_text(encoding="utf-8")
@@ -26,6 +27,60 @@ def usable_shell(name):
 
 BASH = usable_shell("bash")
 SH = usable_shell("sh")
+
+
+class NodeLauncher(unittest.TestCase):
+    def test_version_gate_rejects_node_20(self):
+        import runpy
+        launch = runpy.run_path(str(ROOT / "tools/t3node.py"))
+        candidate = pathlib.Path(sys.executable)
+        with mock.patch.object(subprocess, "check_output", return_value=b"v20.19.1\n"):
+            self.assertIsNone(launch["node_version"](candidate))
+        with mock.patch.object(subprocess, "check_output", return_value=b"v22.0.0\n"):
+            self.assertEqual(launch["node_version"](candidate), "v22.0.0")
+
+    def test_configured_node_works_off_path_and_windows_wrappers_use_it(self):
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "run the full test suite with Node 22+ on PATH")
+        with tempfile.TemporaryDirectory(prefix="t3 tots node ") as directory:
+            folder = pathlib.Path(directory)
+            launcher = folder / "t3node.py"
+            shutil.copyfile(ROOT / "tools/t3node.py", launcher)
+            for tool in ("t3ctl", "t3listen"):
+                (folder / tool).write_text('console.log(process.argv[1], process.argv[2]);', encoding="utf-8")
+            run = lambda *args, **kwargs: subprocess.run([sys.executable, str(launcher), *args], capture_output=True, text=True, **kwargs)
+            fallback = run("t3ctl", "test")
+            self.assertEqual(fallback.returncode, 0, fallback.stderr)
+            self.assertIn("t3ctl test", fallback.stdout)
+            registered = run("--configure", node)
+            self.assertEqual(registered.returncode, 0, registered.stderr)
+            record = folder / "node-path"
+            self.assertEqual(record.read_text(encoding="utf-8").strip(), str(pathlib.Path(node)))
+            invalid = run("--configure", "node")
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertEqual(record.read_text(encoding="utf-8").strip(), str(pathlib.Path(node)))
+            python_path = [str(pathlib.Path(sys.executable).parent)]
+            if os.name == "nt":
+                py = shutil.which("py")
+                if py:
+                    python_path.append(str(pathlib.Path(py).parent))
+                python_path.append(str(pathlib.Path(os.environ["SystemRoot"]) / "System32"))
+            env = {**os.environ, "PATH": os.pathsep.join(python_path)}
+            off_path = run("t3ctl", "hello world", env=env)
+            self.assertEqual(off_path.returncode, 0, off_path.stderr)
+            self.assertIn("t3ctl hello world", off_path.stdout)
+            if os.name == "nt":
+                for tool in ("t3ctl", "t3listen"):
+                    wrapper = tool + ".cmd"
+                    shutil.copyfile(ROOT / "tools/windows" / wrapper, folder / wrapper)
+                    result = subprocess.run([os.environ["ComSpec"], "/d", "/c", ".\\" + wrapper, "hello world"],
+                                            cwd=folder, env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(tool + " hello world", result.stdout)
+            record.unlink()
+            missing = run("t3ctl", "test", env=env)
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn("NODE_TOO_OLD", missing.stderr)
 
 
 def fetcher(tmp):
@@ -125,6 +180,8 @@ class Fetcher(unittest.TestCase):
         win = run(self.f, "emit", "windows", "~\\t3-tots", dst=self.dst).stdout
         self.assertIn("@('tools/windows/t3ctl.cmd','t3ctl.cmd',", win); self.assertNotIn("applescript", win)
         self.assertIn(f"@('manifest.json','manifest.json','{sha((self.dst / 'manifest.json').read_bytes())}')", win)
+        self.assertIn("py -3 $launch --configure", win)
+        self.assertLess(win.index("HASH_MISMATCH"), win.index("py -3 $launch --configure"))
         self.assertIn("  manifest.json\n", run(self.f, "hashes", "linux", dst=self.dst).stdout)
         if not shutil.which("curl"):
             self.skipTest("no curl")
@@ -141,6 +198,7 @@ class Fetcher(unittest.TestCase):
         self.assertTrue(os.access(mac / "t3ui", os.X_OK))
         self.assertEqual((mac / "manifest.json").read_bytes(), (ROOT / "manifest.json").read_bytes())
         self.assertEqual((mac / "VERSION").read_text().strip(), MANIFEST["version"])
+        self.assertTrue(pathlib.Path((mac / "node-path").read_text(encoding="utf-8").strip()).is_file())
 
     def test_linux_install_chmods_only_what_it_installs(self):
         if not shutil.which("curl"):

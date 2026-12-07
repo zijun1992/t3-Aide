@@ -42,7 +42,7 @@ The other connector must list that computer in `t3_environment_links`. Never as 
 ## Setup ("connect T3 MCP")
 Only after the user asks.
 1. T3 Connect limits how many computers a plan links. Any it can't link keep the local tools.
-2. Each computer's tools must be v1.5.0 or later: `node t3ctl record` prints `USAGE: record --started <threadId>`. Update with t3-install-tools first if not.
+2. Each computer's tools must be v1.5.0 or later: `python3 t3node.py t3ctl record` prints `USAGE: record --started <threadId>`. Update with t3-install-tools first if not.
 3. Say once: "Through MCP I can only change threads at or below the level you pick. Pick Full access, or I'll ask before using the local tools on freer threads."
 4. Per computer, give the user one step at a time and wait for their reply after each: in T3 Code press Ctrl/Cmd+K; choose **Use T3 Code in another app (MCP)**; pick **Grok Bot**; send you the message it gives them; on the sign-in page sign in to T3 Connect, pick the level and Approve.
 5. Check: `t3_project_list` through the new connector lists that computer's projects, and `orchestrator_capabilities` shows the level.
@@ -63,7 +63,7 @@ Plain actions go straight through that computer's connector and open no skill: s
 - Send the user's words. Before a follow-up read the newest items (beforePosition above itemCount), so you don't repeat what is there.
 - Every change needs its own new clientRequestId. Keep it: a retry of that same change reuses it, and it is never reused for different content.
 - Start a thread in the runtime mode the user names, else the mode that project's threads run in (runtimeMode). Above this bot's level is a refusal: read t3-routes.
-- After starting a thread, run `node t3ctl record --started <id>` from the tools folder on that computer. If it can't run commands now, add the id to "To record" and run it before the next report there.
+- After starting a thread, run `python3 t3node.py t3ctl record --started <id>` from the tools folder on that computer. If it can't run commands now, add the id to "To record" and run it before the next report there.
 - Never approve, delete, unlink, or change projects, settings or environment preferences through MCP.
 - A bot made for some projects stays in them.
 - A wait or a status that says cancelled can be wrong after a steer or a cancelled queued message: read the thread before reporting or continuing it.

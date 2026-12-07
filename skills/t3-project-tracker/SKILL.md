@@ -11,7 +11,7 @@ The tracker is `<tools folder>/trackers/<project>.md` on the computer where the 
 
 ## Create
 1. Find the project with `t3ctl projects` or `<projects folder>/<name>` from memory. Find related folders with `mdfind` on macOS, `Get-ChildItem` on Windows or `find` on Linux.
-2. Read the README, docs, plans and TODOs, `git log --oneline -30`, `git status -s`, tags and releases, and the project's T3 threads (`node export.js --project '<P>' --days 30 --out out/<P>-tracker.json`).
+2. Read the README, docs, plans and TODOs, `git log --oneline -30`, `git status -s`, tags and releases, and the project's T3 threads (`python3 t3node.py export.js --project '<P>' --days 30 --out out/<P>-tracker.json`).
 3. If nothing states the goal and the date, ask for them.
 4. Show the goal and the top 5 next steps. Write the file after the user confirms.
 

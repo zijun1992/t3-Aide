@@ -34,7 +34,8 @@ The file must be a PNG under 5 MB whose sha256 is `ae44bdac0842f21d74b7cc93975af
    [ -f "$H/userdata/server-runtime.json" ] && echo "t3runtime=yes"; [ -x "$H/bin/t3" ] && echo "t3cli=yes"
    [ -d /Applications ] && find /Applications -maxdepth 1 -name 'T3 Code*.app' 2>/dev/null
    if [ "$(uname -s)" = Darwin ] && [ "$(command -v python3)" = /usr/bin/python3 ] && ! xcode-select -p >/dev/null 2>&1; then echo "python=missing (macOS stub)"; elif command -v python3 >/dev/null; then echo "python=$(python3 -c 'import sys;print("%d.%d"%sys.version_info[:2])')"; else echo "python=missing"; fi
-   command -v node >/dev/null && echo "node=$(node -v)" || echo "node=missing"
+   launcher="$HOME/t3-tots/t3node.py"
+   if [ -f "$launcher" ] && v=$(python3 "$launcher" --version 2>/dev/null); then echo "node=$v (launcher)"; elif n=$(command -v node); then echo "node=$("$n" -v) (PATH)"; else echo "node=missing"; fi
    for d in "$HOME/t3-tots"; do [ -d "$d" ] && echo "tools=$(t "$d"): $(ls "$d" | grep -vE '^(token|listen\.json)$|\.log$' | tr '\n' ' ')"; done; true; }; f
    ```
    Windows (PowerShell):
@@ -43,7 +44,15 @@ The file must be a PNG under 5 MB whose sha256 is `ae44bdac0842f21d74b7cc93975af
    foreach ($d in 'userdata','dev') { if (Test-Path "$H\$d\statev2.sqlite") { "t3data=$d" } }
    if (Test-Path "$H\userdata\server-runtime.json") { 't3runtime=yes' }; if (Test-Path "$H\bin\t3.cmd") { 't3cli=yes' }
    $v = $null; try { $v = py -3 -c "import sys;print('%d.%d'%sys.version_info[:2])" 2>$null } catch {}; if ($v) { "python=$v (py -3)" } else { try { $v = python -c "import sys;print('%d.%d'%sys.version_info[:2])" 2>$null } catch {}; if ($v) { "python=$v (python)" } else { 'python=missing' } }
-   try { "node=$(node -v)" } catch { 'node=missing' }
+   $launcher = "$env:USERPROFILE\t3-tots\t3node.py"
+   $nodeVersion = if (Test-Path -LiteralPath $launcher) {
+     if (Get-Command py -ErrorAction SilentlyContinue) { py -3 $launcher --version 2>$null }
+     elseif (Get-Command python -ErrorAction SilentlyContinue) { python $launcher --version 2>$null }
+   }
+   if ($nodeVersion) { "node=$nodeVersion (launcher)" } else {
+     $pathNode = Get-Command node.exe -ErrorAction SilentlyContinue
+     if ($pathNode) { "node=$(& $pathNode.Source -v) (PATH)" } else { 'node=missing' }
+   }
    foreach ($t in "$env:USERPROFILE\t3-tots") { if (Test-Path $t) { "tools=$t`: $((Get-ChildItem $t -Name | Where-Object { $_ -notmatch '^(token|listen\.json)$|\.log$' }) -join ' ')" } }
    ```
 4. Work out defaults: tools folder = the one in memory or found by the probe, else `~/t3-tots` (Windows `%USERPROFILE%\t3-tots`); name and timezone = what you already know about the user. The projects folder comes later from `t3q.py projects`.
@@ -64,7 +73,7 @@ Don't ask anything else. Name, timezone and projects folder use the defaults unl
 - Without Python: status, waiting, health and usage are unavailable on that computer. Without Node: no threads, follow-ups, reports or digests. Say so and continue with what works.
 
 ## 3. On yes
-1. Install: t3-install-tools "Install on a computer" for each computer with T3 data (every file verified by sha256).
+1. Install: t3-install-tools "Install on a computer" for each computer with T3 data (every file verified by sha256). Select the absolute Node 22+ executable in that step if it was installed separately from PATH.
 2. Token (only if they didn't say read-only, and only where `t3runtime=yes`; otherwise ask them to open T3 Code first): t3-tots-rules "Token", then `t3ctl projects` must list projects. Fill in the token date and expiry in the tools folder's `README.md` (t3-install-tools "README").
 3. Verify each computer and fix anything red before moving on: `t3q.py health`, `t3q.py projects` (its "projects folder guess" becomes the default projects folder), `t3ctl projects` (if token). If `t3ctl` prints `NODE_TOO_OLD`, give the Node line above.
 4. **Full skills and bot-side checks, second pass** (box and skill library only, no extra yes: these are the user's own T3 Tots skills): do every check under t3-install-tools "After an update" again, in case section 1 couldn't (no network then). No skill may be left a placeholder, so none is downloaded from GitHub during normal use. Save the note "T3 Tots bot-side checks done for <tag>". If anything was saved in either pass, say it in one line ("Saved my full skills").

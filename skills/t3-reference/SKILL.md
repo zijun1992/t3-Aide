@@ -8,7 +8,7 @@ description: >-
 Reference only. It changes nothing by itself: the rules for acting are in t3-tots-rules.
 
 ## t3ctl commands
-`node t3ctl` with no arguments prints the same list and needs no token.
+`python3 t3node.py t3ctl` with no arguments prints the same list and needs no token.
 
 | Area | Commands |
 |---|---|

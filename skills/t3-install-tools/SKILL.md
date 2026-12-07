@@ -48,17 +48,18 @@ GitHub CLI, which works for a private repo on a computer where `gh auth status` 
 Installs tools only. Live Grok Bot skills are applied by the main agent with UpdateSkill from `skills --write`;
 other agents install skills with `t3ctl skills install`. The tools folder stays flat: each file
 goes to its manifest `dest` (tools/windows/t3ctl.cmd becomes t3ctl.cmd)."""
-import difflib, hashlib, json, os, pathlib, re, shutil, sys, time, unicodedata, urllib.error, urllib.request
+import difflib, hashlib, json, os, pathlib, re, shutil, subprocess, sys, time, unicodedata, urllib.error, urllib.request
 REPO = "Deepusleepy/t3-tots"; PIN = "v1.5.2-aide.1"
 PINNED = {
  "tools/t3q.py": ["t3q.py", "12d29e79ae4db85a25ee89385255195bc1fd3680715065c55d2a91160ba7e023"],
+ "tools/t3node.py": ["t3node.py", "3025ff1c79952a3e417919442f3d06d2cb7fddcfb35f23bb3ce73b907af8ad74"],
  "tools/thread-match.js": ["thread-match.js", "4127b89c1a4235c970e02bf450d227402ed4bf6d98b927e148463c1352918113"],
  "tools/redact.js": ["redact.js", "9ffc81743d00a35f3d8be22c3adb4b96aa1bb8660f8a3052fd226fb1946eb142"],
  "tools/private-file.js": ["private-file.js", "1266c13d6dfda2b3f85f10e8bc835e578b0105790c14ec6f64b3dac12ccd2dd5"],
  "tools/t3ctl": ["t3ctl", "681362fa18f6808cb4f6a1309ea317b32bed7d420593dcfcab02994a10387d0b"],
- "tools/windows/t3ctl.cmd": ["t3ctl.cmd", "b53d3a36313f6d78c4feeba028823c836b3e64e3b42a5b33ea4a6fe73be30d6e"],
+ "tools/windows/t3ctl.cmd": ["t3ctl.cmd", "0b832b6954715dfa936df97d5df024d022e1684f07a044091ff635bd5ecef21e"],
  "tools/t3listen": ["t3listen", "c6e6f7a2872d7cbfc5da780d5bb3d36dbd99f1e4bc72033246d646a164491a79"],
- "tools/windows/t3listen.cmd": ["t3listen.cmd", "2a818c7c0471268de6b065ac20e08ff849a6262d07752160ee651a29286abcf5"],
+ "tools/windows/t3listen.cmd": ["t3listen.cmd", "ac2e21eef38832ce2330292c565c405d9c0442a03f6a8456245b5742a624e786"],
  "tools/export.js": ["export.js", "666093930cf3f2cafa270e7859635d243e81e490d4d8fee4f89da8e1c522773b"],
  "tools/survey.js": ["survey.js", "2b7626993882eb6fccfef6bca90d366c8c3a3bc54542013e99882f36890047a1"],
  "tools/t3ui": ["t3ui", "221951527b7250375dc97ec63fababa09e693b3af0e5ae1132d42aee67f2b23f"],
@@ -122,6 +123,8 @@ def install_box(tag, mb):
         f = DST / d; f.parent.mkdir(parents=True, exist_ok=True); t = f.with_name(f.name + ".part"); t.write_bytes(b); os.replace(t, f)
     for d in ("t3ctl", "t3listen", "t3ui"):
         if (DST / d).exists(): os.chmod(DST / d, 0o755)
+    if "t3node.py" in got:
+        subprocess.run([sys.executable, str(DST / "t3node.py"), "--configure"], check=False)
     (DST / "VERSION").write_text(tag + "\n")
     print(f"OK {tag}: {len(got)} files verified in {DST}" + (f" (from {SRC})" if SRC else ""))
     print('NEXT: open the t3-install-tools skill as it is now (it may have just been updated) and do every check under "After an update". Do not skip this: it holds the changes that are made on the bot side.')
@@ -199,8 +202,8 @@ def sealed(sid, desc, body):
 # Templates made before v1.4.34 had no seal. What they shipped is known and will not change: two placeholder texts, and the
 # hand-shortened t3-tots-rules, t3-getting-started and t3-install-tools bodies (sha256 of each, with its release). Nothing is
 # ever added here.
-OLD_STUBS = [re.compile(r"Follow t3-tots-rules\.\n\nFull skill \(pinned release (?P<tag>v\d+\.\d+\.\d+)\): https://raw\.githubusercontent\.com/Deepusleepy/t3-tots/(?P=tag)/skills/(?P<id>t3-[a-z-]+)/SKILL\.md\nFetch and follow it before running any step not shown here\."),
-             re.compile(r"Follow t3-tots-rules\.\n\nFull skill: skills/(?P<id>t3-[a-z-]+)/SKILL\.md in github\.com/Deepusleepy/t3-tots release (?P<tag>v\d+\.\d+\.\d+)\.")]
+OLD_STUBS = [re.compile(r"Follow t3-tots-rules\.\n\nFull skill \(pinned release (?P<tag>v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\): https://raw\.githubusercontent\.com/Deepusleepy/t3-tots/(?P=tag)/skills/(?P<id>t3-[a-z-]+)/SKILL\.md\nFetch and follow it before running any step not shown here\."),
+             re.compile(r"Follow t3-tots-rules\.\n\nFull skill: skills/(?P<id>t3-[a-z-]+)/SKILL\.md in github\.com/Deepusleepy/t3-tots release (?P<tag>v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.")]
 OLD_SHORTENED = {
  "43a479f07679b6112468c302bc5330721e64bf077c567b34dff2598ccbe0cfbb": "v1.4.28", "5bd237f54dfd32d231ac2975be51de37859ecb815cef695700052e64388e5a02": "v1.4.28", "a4cb47ef7e0b394478455c63241dbdea547842a22d1a19da3d75f3eaf859b893": "v1.4.28",
  "cfbf2b1aabbd5022c3811e8b56be23fdc5a0b48b6822ce7102e28b6531f8e61c": "v1.4.29", "783ac25f68253cde36969dffbdcac1b6603912d6d3414a2a1dae1a9b0c9aa1ba": "v1.4.29", "9b72dc50d294dc3185e48bb11ddb82366502ff0dc0f3953f7d27bfa31dfdcac7": "v1.4.29",
@@ -251,7 +254,7 @@ def rel_skills(tag, src=None):  # the tag's t3-* skills, each verified against t
     return m, rel
 def skills(tag, write=False, show=None, placeholders=False, base=None, base_src=None):
     if not LIVE.is_dir():
-        print(f"skills: no live skills folder at {LIVE} (not Grok Bot). Other agents: node t3ctl skills install --to <dir>"); return
+        print(f"skills: no live skills folder at {LIVE} (not Grok Bot). Other agents: python3 t3node.py t3ctl skills install --to <dir>"); return
     m, rel = rel_skills(tag, SRC)
     if not rel: print(f"skills: {tag} manifest lists no skills (before v1.4.0) - skill sync skipped"); return
     if IT in rel:
@@ -450,6 +453,11 @@ foreach ($x in $L) {{ $o=Join-Path $T $x[1]; New-Item -ItemType Directory -Force
   if ((Get-FileHash -Algorithm SHA256 $o).Hash.ToLower() -ne $x[2]) {{ Remove-Item -Recurse -Force $T; throw "HASH_MISMATCH $($x[0]) - nothing installed" }} }}
 foreach ($x in $L) {{ $o=Join-Path $D $x[1]; New-Item -ItemType Directory -Force (Split-Path $o) | Out-Null; Move-Item -Force (Join-Path $T $x[1]) $o }}
 Remove-Item -Recurse -Force $T; Set-Content -Encoding ascii (Join-Path $D 'VERSION') '{tag}'
+if ($L | Where-Object {{ $_[1] -eq 't3node.py' }}) {{
+  $launch = Join-Path $D 't3node.py'
+  if (Get-Command py -ErrorAction SilentlyContinue) {{ py -3 $launch --configure }}
+  elseif (Get-Command python -ErrorAction SilentlyContinue) {{ python $launch --configure }}
+}}
 "OK {tag}: $($L.Count) files verified in $D"
 '@))""")
     else:
@@ -457,6 +465,7 @@ Remove-Item -Recurse -Force $T; Set-Content -Encoding ascii (Join-Path $D 'VERSI
         rows = "\n".join(f"get '{f['path']}' '{f['dest']}' '{f['sha256']}'" for f in fl)
         ex = " ".join(f'"$D/{p}"' for p in ("t3ctl", "t3listen", "t3ui") if any(f["dest"] == p for f in fl))
         mv = " ".join(f'"{f["dest"]}"' for f in fl)
+        configure = 'if command -v python3 >/dev/null 2>&1; then python3 "$D/t3node.py" --configure || :; fi' if any(f["dest"] == "t3node.py" for f in fl) else ""
         dl = (f'gh api "{api}$1?ref={tag}" -H "Accept: application/vnd.github.raw" > "$T/$2"' if GH else
               'if command -v curl >/dev/null 2>&1; then curl -fsSL "$B$1" -o "$T/$2"; else wget -qO "$T/$2" "$B$1"; fi')
         print(f"""sh -s <<'T3TOTS_EOF'
@@ -469,6 +478,7 @@ get() {{ mkdir -p "$T/$(dirname "$2")"
 {rows}
 for f in {mv}; do mkdir -p "$D/$(dirname "$f")"; mv -f "$T/$f" "$D/$f"; done
 chmod +x {ex}; rm -rf "$T"; echo '{tag}' > "$D/VERSION"
+{configure}
 echo "OK {tag}: {len(fl)} files verified in $D"
 T3TOTS_EOF""")
 else: print(__doc__)
@@ -483,19 +493,20 @@ The box can't download from a private repo. Pick the first option that works:
 `check` can't see a private repo's releases from the box. Run `gh release view -R Deepusleepy/t3-tots --json tagName,publishedAt,body` on a computer with `gh` instead.
 
 ## Install on a computer
-Files per OS come from `manifest.json` (`targets`; names below are installed names): every computer gets `t3q.py`, `t3ctl`, `t3listen`, `thread-match.js`, `redact.js`, `private-file.js`, `export.js`, `survey.js`, `cleanup/scan.py`; Windows also `t3ctl.cmd` and `t3listen.cmd`; macOS also `t3ui` + `ui-*.applescript`. `make_report.py` and `report.py` stay on the box.
+Files per OS come from `manifest.json` (`targets`; names below are installed names): every computer gets `t3q.py`, `t3node.py`, `t3ctl`, `t3listen`, `thread-match.js`, `redact.js`, `private-file.js`, `export.js`, `survey.js`, `cleanup/scan.py`; Windows also `t3ctl.cmd` and `t3listen.cmd`; macOS also `t3ui` + `ui-*.applescript`. `make_report.py` and `report.py` stay on the box.
 1. On the box: `python3 /workspace/t3tots_fetch.py emit <macos|linux|windows> '<tools folder>'` (e.g. `~/t3-tots`, Windows `~\t3-tots`). It prints one command.
 2. Run that command unchanged on the computer (zsh/bash on macOS/Linux, PowerShell on Windows). It downloads from the pinned tag, checks every sha256 there, and only then moves the files into the tools folder (flat, as on the box), including `manifest.json`, and writes `VERSION`. Expect `OK <tag>: <n> files verified in <folder>`.
 3. No internet on the computer or no curl/wget: CopyFromBox each file listed by `python3 /workspace/t3tots_fetch.py hashes <os>` (`manifest.json` included) from `/workspace/t3-tots-tools/<file>` to `<tools folder>/<file>` (CopyFromBox is byte-exact), compare hashes on the computer (macOS `shasum -a 256`, Linux `sha256sum`, Windows `Get-FileHash -Algorithm SHA256`), run `chmod +x t3ctl t3listen` on macOS and Linux (on macOS also `chmod +x t3ui`), and write the tag to `VERSION`.
-4. Check: `t3q.py health` prints the T3 server state (or `NO_T3_DATA`); `node t3ctl` with no args and `node t3listen help` print usage (or `NODE_TOO_OLD`). Installing the files doesn't start `t3listen`; that's t3-phone-answers, after the user opts in.
+4. Record Node from the verified tools folder. The generated command tries `python3 t3node.py --configure` (`py -3` or `python` on Windows), preserving a valid existing selection. For a separate Node install, supply its absolute path, for example `py -3 t3node.py --configure 'D:\Node 22\node.exe'`. Run this step after a manual copy as well. The launcher verifies the version before writing the local `node-path` file. If no Node 22+ is available, the Python-only tools still work.
+5. Check: `t3q.py health` prints the T3 server state (or `NO_T3_DATA`); `python3 t3node.py t3ctl` with no args and `python3 t3node.py t3listen help` print usage (or `NODE_TOO_OLD`). Installing the files doesn't start `t3listen`; that's t3-phone-answers, after the user opts in.
 
 ## Skills
-Grok Bot keeps the t3-* skills as live skills; "Update T3 Tots" below keeps them on the same release as the scripts. `python3 /workspace/t3tots_fetch.py skills [tag]` compares them read-only (default tag: latest release). Another agent on a computer (Claude Code, Codex, Cursor and so on) gets them with `node t3ctl skills install --to <its skills folder>`, run from a repo checkout or an unpacked release (see the repo README).
+Grok Bot keeps the t3-* skills as live skills; "Update T3 Tots" below keeps them on the same release as the scripts. `python3 /workspace/t3tots_fetch.py skills [tag]` compares them read-only (default tag: latest release). Another agent on a computer (Claude Code, Codex, Cursor and so on) gets them with `python3 tools/t3node.py t3ctl skills install --to <its skills folder>`, run from a repo checkout or an unpacked release (see the repo README).
 
 ## README
 Create `README.md` in the tools folder if it's missing (keep the user's edits otherwise). Write it for that computer's OS only: what the folder is (T3 Tots helper scripts from github.com/Deepusleepy/t3-tots), the installed version, token issued yes/no with date and 90-day expiry, how to revoke, and that deleting the folder removes T3 Tots from this computer. On updates, change only the version line.
-- macOS/Linux: commands as `./t3ctl` and `python3 t3q.py`; revoke with `~/.t3/bin/t3 auth session list`, then `~/.t3/bin/t3 auth session revoke <id>`; remove by moving the folder to the Trash. Mention `t3ui` only on macOS.
-- Windows: commands as `node t3ctl` and `py -3 t3q.py` (the `.cmd` wrappers drop double quotes); revoke with `%USERPROFILE%\.t3\bin\t3.cmd auth session list`, then `... revoke <id>`; remove by deleting the folder to the Recycle Bin in Explorer. No `chmod`, no `t3ui`, no Mac test threads.
+- macOS/Linux: commands as `python3 t3node.py t3ctl` and `python3 t3q.py`; revoke with `~/.t3/bin/t3 auth session list`, then `~/.t3/bin/t3 auth session revoke <id>`; remove by moving the folder to the Trash. Mention `t3ui` only on macOS.
+- Windows: commands as `py -3 t3node.py t3ctl` and `py -3 t3q.py`; revoke with `%USERPROFILE%\.t3\bin\t3.cmd auth session list`, then `... revoke <id>`; remove by deleting the folder to the Recycle Bin in Explorer. No `chmod`, no `t3ui`, no Mac test threads.
 
 ## Checking a computer
 Hash its files (step 3 commands) and compare with `python3 /workspace/t3tots_fetch.py hashes <os>`; any difference or missing file = offer to reinstall (steps 1 and 2) after the user's yes. Never "fix" a script by hand on a user's computer.
@@ -506,7 +517,7 @@ Use only when the user asks ("update T3 Tots", "update T3 Tots tools", "update m
 2. **Show and ask once.** One short message: installed and latest tag, 2 to 4 lines of the notes, changed scripts, new and changed skills, and any live t3-* skill the release no longer has. Nothing changed in scripts or skills: say it's up to date and stop. A skill listed as `yours` was edited by the user and the release didn't change it: name it as "your edit, kept" and never offer to replace it; they can say "reset <skill>" to take the release copy. A skill listed as `both` was edited by the user and also changed by the release: name it and say it is handled one by one ("Skills you edited"). Scripts current but skills differ: still offer the skills. Skills the check calls `placeholder` are the short copies a bot template ships: don't ask about those, save the full copies ("After an update") and say "saved the full copies of N skills". Ask "Update to <tag>?". The user can answer "yes, but skip <skill>": leave that skill out, and after step 3c run `python3 /workspace/t3tots_fetch.py keep <skill> <tag>` so later checks leave it alone until another release changes it.
 3. **On yes**, in this order:
    a. Box: `python3 /workspace/t3tots_fetch.py update <tag>` (skip if `VERSION` already says that tag). It verifies against that tag's `manifest.json` and replaces the box manifest.
-   b. Computers: for each T3 computer in memory (ListMachines; offline ones are listed and offered later), run "Install on a computer" steps 1 and 2 with its OS and tools folder. Update the version line in its `README.md`. If `node t3listen status` there shows it running, run `node t3listen install` again so it restarts on the new version; add `--approvals` only if status showed "installed with --approvals" before the update (tools before v1.4.1 don't print that line, so use memory or ask). `listen.json` is kept.
+   b. Computers: for each T3 computer in memory (ListMachines; offline ones are listed and offered later), run "Install on a computer" steps 1 and 2 with its OS and tools folder. Update the version line in its `README.md`. If `python3 t3node.py t3listen status` there shows it running, run `python3 t3node.py t3listen install` again so it restarts on the new version; add `--approvals` only if status showed "installed with --approvals" before the update (tools before v1.4.1 don't print that line, so use memory or ask). `listen.json` is kept.
    c. Skills: `python3 /workspace/t3tots_fetch.py skills <tag> --write --base <the tag that was installed before step a>`. It downloads each `skills/<id>/SKILL.md` of the tag (or reads it with `--from`), checks its sha256 against the tag's `manifest.json` (any mismatch writes nothing), and fills `/workspace/t3-tots-skill-sync/<tag>/` with `PLAN.json` (apply order, t3-tots-rules first and t3-install-tools last), one `<id>.json` per new or changed skill (`id`, `new` true|false, `name`, `description`, `body` without frontmatter), the full verified `<id>.SKILL.md`, and `t3tots_fetch.py` when t3-install-tools changed.
    d. Apply: skills under `ask_the_owner` in `PLAN.json` are handled as "Skills you edited" says, after the rest, and skills under `yours_kept` stay as they are. First run `python3 /workspace/t3tots_fetch.py recheck /workspace/t3-tots-skill-sync/<tag>`: it must print `OK`. If it prints `CHANGED <ids>`, those skills were edited after the plan was made: apply none of them and run step c again. Then for each entry of `apply_in_order`, in order, the main Grok Bot agent calls UpdateSkill once with that json's name, description and body (action write; pass id to rewrite an existing skill, omit id to create a new one). Skip skills the user excluded. A subagent can't call UpdateSkill: it stops after step c and hands the main agent the folder path and the plan.
    e. t3-install-tools goes last. If it is under `ask_the_owner` (the user edited it and hasn't answered yet), skip this step for now: the box tools from step a stay as they are, and this step is done right after their answer. Its prepared body already pins `<tag>` and that tag's tool hashes (the fetcher rewrites `PIN` and `PINNED` from the manifest, and keeps the live body if that release's copy has no skill sync). After its UpdateSkill, copy the folder's `t3tots_fetch.py` over `/workspace/t3tots_fetch.py` (or save the fetcher from the updated skill), then run `python3 /workspace/t3tots_fetch.py box`. It must print `OK <tag>`; a `HASH_MISMATCH` means the pin and the box disagree, so stop and report.

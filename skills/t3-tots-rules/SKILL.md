@@ -104,7 +104,7 @@ An `$env:` setting stays for the rest of the session, so clear it after use: `$e
 ## Tools on each computer
 The tools folder is the one saved in memory at setup. If memory has none, use `~/t3-tots` (Windows `%USERPROFILE%\t3-tots`) if it exists, else ask, and save the answer to memory. A new install defaults to `~/t3-tots`. Every script works from wherever it lives and reads the `token` file next to it. `t3ctl` and `t3listen` need `thread-match.js` and `private-file.js` next to them. `t3ctl` also needs `redact.js`.
 
-Run scripts from the tools folder. Use `python3` on macOS and Linux. On Windows use `py -3`, else `python`, and never the bare `python3` Store alias. Run Node scripts as `node <file>`. On Windows always run `node t3ctl` and `node t3listen`, never the `.cmd` wrappers, which drop double quotes. A value that starts with `--` goes in as `--key=value`, for example `--text=--force`. Minimum versions: Python 3.8 (3.9 for report.py), Node 22 for `t3ctl` and `t3listen`, Node 18 for `export.js` and `survey.js`.
+Run scripts from the tools folder. Every command shown as `t3ctl ...`, `t3listen ...`, `export.js ...` or `survey.js ...` goes through `python3 t3node.py <tool> ...`. On Windows replace `python3` with `py -3` or the saved `python` command. The launcher reads the installed `node-path` and accepts a PATH fallback only with Node 22 or later. Use Python 3.8 or later (3.9 for report.py) and use the launcher directly for values containing quotes. A value that starts with `--` goes in as `--key=value`, for example `--text=--force`.
 
 ### t3q.py
 Read-only database queries. It needs no token. Commands: `overview`, `waiting`, `thread`, `projects`, `health`, `usage`. Settings: `T3_DAYS`, `T3_ALL=1`, `T3_Q` (thread words or id), `T3_LAST`, `T3_WEEK=1`.
@@ -112,7 +112,7 @@ Read-only database queries. It needs no token. Commands: `overview`, `waiting`, 
 ### t3ctl
 Uses T3's local API and needs the token, except `skills`. Running it with no arguments prints usage. If a command prints the usage line instead of running, that computer has older tools: say so once and offer t3-install-tools "Update T3 Tots (scripts and skills)". Don't retry other spellings.
 
-For the command list run `node t3ctl` with no arguments (it needs no token). The full table is in t3-reference "t3ctl commands".
+For the command list run `python3 t3node.py t3ctl` with no arguments (it needs no token). The full table is in t3-reference "t3ctl commands".
 
 `--project` takes a project id, its folder, an exact title, then the one title containing the words. Several matches print `AMBIGUOUS` with the candidates (never the first one); an empty value is a usage error.
 
@@ -138,7 +138,7 @@ Scripts print these words. Relay them in plain words, not as errors. This is the
 | `NO_T3_DATA` | T3 Code never ran there, or `T3CODE_HOME` points elsewhere |
 | `T3_NOT_RUNNING`, `T3_NOT_REACHABLE`, `NO_T3` | Open T3 Code |
 | `NO_TOKEN`, `TOKEN_REJECTED` | Issue or reissue the token ("Token" below) |
-| `NODE_TOO_OLD`, `PYTHON_TOO_OLD` | Upgrade (t3-getting-started lists per-OS commands) |
+| `NODE_TOO_OLD`, `PYTHON_TOO_OLD` | Configure an existing Node 22+ with t3-install-tools, or upgrade using t3-getting-started |
 | `T3_SCHEMA_CHANGED` | This T3 Code version changed its database. The read-only queries need an update (t3-install-tools "Update T3 Tots (scripts and skills)"); use `t3ctl` meanwhile |
 | `T3_DB_BUSY` | Retry in a few seconds |
 | `BAD_SETTING` | A number setting such as `T3_DAYS` or `T3_LAST` isn't a whole number of 1 or more. Fix it and rerun |

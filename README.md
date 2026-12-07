@@ -23,7 +23,8 @@ Start with [t3-getting-started](skills/t3-getting-started/SKILL.md). Install and
 | Tool | Where | What |
 |---|---|---|
 | `t3q.py` | all | Read-only T3 DB queries. No token. |
-| `t3ctl` | all | Local API client and `skills` installer. `node t3ctl` prints usage. |
+| `t3ctl` | all | Local API client and `skills` installer. `python3 t3node.py t3ctl` prints usage. |
+| `t3node.py` | all | Runs the Node tools using the executable recorded during setup. |
 | `t3listen` | all | Optional. Pushes questions and run ends to your webhook. |
 | `thread-match.js` | all | Shared thread lookup used by `t3ctl` and `t3listen`. Not run on its own. |
 | `redact.js` | all | Shared output redaction used by `t3ctl`. Not run on its own. |
@@ -32,7 +33,7 @@ Start with [t3-getting-started](skills/t3-getting-started/SKILL.md). Install and
 | `t3ui` + `ui-*.applescript` | macOS | UI fallback if the local API is down (needs Accessibility). |
 | `cleanup/scan.py` | all | Read-only disk-usage scan. |
 | `cleanup/make_report.py`, `report/report.py` | Grok Bot box | HTML cleanup report and briefing. |
-| `t3ctl.cmd`, `t3listen.cmd` | Windows | `cmd` wrappers. From PowerShell use `node t3ctl`. |
+| `t3ctl.cmd`, `t3listen.cmd` | Windows | `cmd` wrappers that use the Python launcher. For PowerShell, use `py -3 t3node.py t3ctl` directly. |
 
 ## Install
 
@@ -45,8 +46,8 @@ Install from a release tag, not from `main`. Every file is checked against that 
 ```sh
 gh release download -R Deepusleepy/t3-tots --archive tar.gz
 tar xzf t3-tots-*.tar.gz && cd t3-tots-*/
-node tools/t3ctl skills install --to ~/.claude/skills --dry-run
-node tools/t3ctl skills install --to ~/.claude/skills
+python3 tools/t3node.py t3ctl skills install --to ~/.claude/skills --dry-run
+python3 tools/t3node.py t3ctl skills install --to ~/.claude/skills
 ```
 
 Clone the same tag:
@@ -54,21 +55,23 @@ Clone the same tag:
 ```sh
 git clone --branch <tag> --depth 1 https://github.com/Deepusleepy/t3-tots.git
 cd t3-tots
-node tools/t3ctl skills install --to ~/.claude/skills --dry-run
-node tools/t3ctl skills install --to ~/.claude/skills
+python3 tools/t3node.py t3ctl skills install --to ~/.claude/skills --dry-run
+python3 tools/t3node.py t3ctl skills install --to ~/.claude/skills
 ```
 
-Windows: `gh release download -R Deepusleepy/t3-tots --archive zip`, expand, then `--to "$env:USERPROFILE\.claude\skills"`.
+Windows: `gh release download -R Deepusleepy/t3-tots --archive zip`, expand, then run `py -3 tools/t3node.py t3ctl skills install --to "$env:USERPROFILE\.claude\skills"` from the unpacked folder.
 
 Skill folders: Claude Code `~/.claude/skills`, Codex `~/.agents/skills`, Cursor `~/.cursor/skills`, Hermes `~/.hermes/skills` (same paths under `%USERPROFILE%` on Windows). Install into one folder only. Cursor also loads the other three, so a second copy is listed twice.
 
 Then ask the agent to set up T3 Tots. It follows [AGENTS.md](AGENTS.md) (hash-check against `manifest.json`. Grok Bot-only steps: `t3-tots-rules` "Grok Bot only"). Updates use the same commands. Edited skills are kept unless you pass `--force` (the old copy goes to `out/skills-backup/<timestamp>/`).
 
+The installer records the absolute path to Node 22+ in `node-path` next to the tools. To select a separate installation on Windows, run `py -3 t3node.py --configure 'D:\Node 22\node.exe'` from the tools folder, then verify it with `py -3 t3node.py --version`. On macOS and Linux use `python3` in place of `py -3`. The launcher accepts a PATH fallback only when its Node version is 22 or later. For examples below, use `py -3` or your saved `python` command on Windows.
+
 ## Phone answers (optional)
 
 `t3listen` POSTs live T3 events to a webhook you set up (`setup`, then `install` at login). Events: `request.opened` / `request.resolved`, and `thread.finished` / `failed` / `cancelled`. Approvals only if you turn them on. Usage-limit stops can arm T3's Resume at reset.
 
-When T3 stops answering on an open connection (after a T3 restart the socket can stay half-open, and Node's WebSocket then never finishes closing), the listener exits with code 1 within about two minutes. The macOS LaunchAgent and the Linux systemd unit start a fresh one, and its catch-up reports what ended meanwhile. The Windows logon task retries every minute up to 255 times (the Task Scheduler limit). A Windows Startup shortcut launches it once per sign-in. That exit, or more than 3 starts in an hour, posts one `listener.unhealthy` event to the main bot, at most once an hour. `node t3listen status` shows `last alive`, the last message from T3, and the starts in the last hour.
+When T3 stops answering on an open connection (after a T3 restart the socket can stay half-open, and Node's WebSocket then never finishes closing), the listener exits with code 1 within about two minutes. The macOS LaunchAgent and the Linux systemd unit start a fresh one, and its catch-up reports what ended meanwhile. The Windows logon task retries every minute up to 255 times (the Task Scheduler limit). A Windows Startup shortcut launches it once per sign-in. That exit, or more than 3 starts in an hour, posts one `listener.unhealthy` event to the main bot, at most once an hour. `python3 t3node.py t3listen status` shows `last alive`, the last message from T3, and the starts in the last hour.
 
 The listener allows 20 seconds for HTTP requests, with shorter defaults for its token probe (5 seconds) and setup project lookup (8 seconds). Set `T3LISTEN_FETCH_TIMEOUT_MS` in the listener process environment to override those deadlines. Webhook timeouts enter the existing delivery retry policy.
 
@@ -102,7 +105,7 @@ A pattern is a JavaScript regex string, or an object:
 - `lines`: which part of the reply to test. `all` (default, the whole reply), `first`, `last`, or `edge` (the first and the last line, each on its own).
 - `notNegated`: `true` means a match counts only when its clause has no negation word before it. A clause ends at `.` `!` `?` or `;` followed by a space or the line end, at `,`, or at a line break, so `v1.4` and `usage.limit` stay whole. Curly apostrophes count as `'`. "Nothing needs a decision from you" doesn't match a "needs a decision" pattern.
 
-Filters see the whole last reply of the run that ended, not only the 600 characters in `lastReply`. They run on the listener's own thread, so each check gets 1 second: a pattern that takes longer on a reply (one that backtracks badly, such as `(a+)+b`) is cut off, the event is sent, and `listen.log` says so. Keep patterns simple. A filtered run end is logged in `listen.log` and marked as reported, so a restart doesn't send it later. `node t3listen preview-finish --thread <id>` says when filters would hold an event back, and `node t3listen status` lists which filters are on, or says the filters are invalid. A bad value, such as a pattern that doesn't compile, stops the listener at startup with `BAD_LISTEN_CONFIG` and names the setting. A key the filters don't know is ignored and listed in `listen.log` and `status`, so a newer `listen.json` never stops an older listener.
+Filters see the whole last reply of the run that ended, not only the 600 characters in `lastReply`. They run on the listener's own thread, so each check gets 1 second: a pattern that takes longer on a reply (one that backtracks badly, such as `(a+)+b`) is cut off, the event is sent, and `listen.log` says so. Keep patterns simple. A filtered run end is logged in `listen.log` and marked as reported, so a restart doesn't send it later. `python3 t3node.py t3listen preview-finish --thread <id>` says when filters would hold an event back, and `python3 t3node.py t3listen status` lists which filters are on, or says the filters are invalid. A bad value, such as a pattern that doesn't compile, stops the listener at startup with `BAD_LISTEN_CONFIG` and names the setting. A key the filters don't know is ignored and listed in `listen.log` and `status`, so a newer `listen.json` never stops an older listener.
 
 Example: send finishes only when the reply has a `STUCK` or `BLOCKED` status line, opens or closes with stuck, blocked or error, names a usage limit or HTTP 429 on its first or last line, or says something needs a decision. Skip cancels whose reply has an uppercase `WAITING` line that names a watch or wake-up still running.
 
@@ -160,21 +163,21 @@ A `thread.failed.batch` event looks like this. Each entry in `failures` has the 
 }
 ```
 
-`usageLimit`, `autoResumeSet`, `resumeAt` and `repeatsSuppressed` appear only when they apply, as on `thread.failed`. Each run in a batch is marked as reported, so a restart doesn't send it again. A failure still waiting in a wave, or still unsent, is resent once when the listener restarts; a reconnect to T3 doesn't send it twice. `node t3listen status` lists which of these settings are on. `node t3listen preview-finish --thread <id>` says when a failure would be held back as a repeat.
+`usageLimit`, `autoResumeSet`, `resumeAt` and `repeatsSuppressed` appear only when they apply, as on `thread.failed`. Each run in a batch is marked as reported, so a restart doesn't send it again. A failure still waiting in a wave, or still unsent, is resent once when the listener restarts; a reconnect to T3 doesn't send it twice. `python3 t3node.py t3listen status` lists which of these settings are on. `python3 t3node.py t3listen preview-finish --thread <id>` says when a failure would be held back as a repeat.
 
 ### More bots and subscriptions (optional)
 
 One listener can send to several bots. The main bot is the webhook from `setup`, and it gets everything until you unsubscribe it from something. Any other bot gets only what it is subscribed to: one project, several, or certain kinds of event from anywhere. Several bots can get the same project, and each gets its own copy. What no bot is subscribed to is sent to nobody.
 
 ```sh
-node t3listen bot add site --project "my-site"            # paste that bot's webhook URL, then its Authorization line
-node t3listen bot add alerts --events failed              # failures from every project (--everything for a full second copy)
-node t3listen unsubscribe main --project "my-site"        # the main bot stops getting my-site
-node t3listen unsubscribe main --events finished,cancelled
-node t3listen subscribe main --project "my-site"          # undo
-node t3listen bots                                        # who gets what
-node t3listen test --bot site
-node t3listen bot remove site
+python3 t3node.py t3listen bot add site --project "my-site"            # paste that bot's webhook URL, then its Authorization line
+python3 t3node.py t3listen bot add alerts --events failed              # failures from every project (--everything for a full second copy)
+python3 t3node.py t3listen unsubscribe main --project "my-site"        # the main bot stops getting my-site
+python3 t3node.py t3listen unsubscribe main --events finished,cancelled
+python3 t3node.py t3listen subscribe main --project "my-site"          # undo
+python3 t3node.py t3listen bots                                        # who gets what
+python3 t3node.py t3listen test --bot site
+python3 t3node.py t3listen bot remove site
 ```
 
 - Event kinds: `questions`, `approvals`, `finished`, `cancelled`, `failed`.
@@ -210,7 +213,7 @@ Threads that `t3ctl new` and `t3ctl tasks --upsert` start in `approval-required`
 
 ## Requirements
 
-- **Python 3.8+** for `t3q.py` and `cleanup/scan.py` (3.9+ for `report/report.py`). Windows: `py -3`.
+- **Python 3.8+** for the launcher, `t3q.py` and `cleanup/scan.py` (3.9+ for `report/report.py`). Windows: `py -3`.
 - **Node 22+** for `t3ctl` and `t3listen` (Node 18+ for `export.js` and `survey.js`).
 - **T3 Code** installed and opened at least once.
 

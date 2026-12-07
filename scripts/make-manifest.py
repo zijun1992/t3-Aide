@@ -26,6 +26,7 @@ def safe_rel(value, what):
 ALL = ["macos", "linux", "windows", "box"]
 TOOLS = [  # repo path, installed path, targets, purpose
     ("tools/t3q.py", "t3q.py", ALL, "read-only T3 database queries"),
+    ("tools/t3node.py", "t3node.py", ALL, "launch Node tools with the locally configured Node 22+ executable"),
     ("tools/thread-match.js", "thread-match.js", ALL, "shared thread lookup for t3ctl and t3listen"),
     ("tools/redact.js", "redact.js", ALL, "shared output redaction for t3ctl"),
     ("tools/private-file.js", "private-file.js", ALL, "private atomic writes for t3ctl and t3listen state, logs, prompts and copies"),
@@ -92,6 +93,8 @@ def update_pins(version, files, check):
         ],
     }
     for file, rules in changes.items():
+        if not file.is_file():  # sync-skills can generate a manifest for a partial skill tree
+            continue
         old = file.read_bytes().decode("utf-8")
         new = old
         for pattern, replacement in rules:

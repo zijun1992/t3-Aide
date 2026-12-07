@@ -23,6 +23,20 @@
    "purpose": "read-only T3 database queries"
   },
   {
+   "path": "tools/t3node.py",
+   "dest": "t3node.py",
+   "kind": "tool",
+   "bytes": 3531,
+   "sha256": "3025ff1c79952a3e417919442f3d06d2cb7fddcfb35f23bb3ce73b907af8ad74",
+   "targets": [
+    "macos",
+    "linux",
+    "windows",
+    "box"
+   ],
+   "purpose": "launch Node tools with the locally configured Node 22+ executable"
+  },
+  {
    "path": "tools/thread-match.js",
    "dest": "thread-match.js",
    "kind": "tool",
@@ -82,8 +96,8 @@
    "path": "tools/windows/t3ctl.cmd",
    "dest": "t3ctl.cmd",
    "kind": "tool",
-   "bytes": 23,
-   "sha256": "b53d3a36313f6d78c4feeba028823c836b3e64e3b42a5b33ea4a6fe73be30d6e",
+   "bytes": 188,
+   "sha256": "0b832b6954715dfa936df97d5df024d022e1684f07a044091ff635bd5ecef21e",
    "targets": [
     "windows",
     "box"
@@ -108,8 +122,8 @@
    "path": "tools/windows/t3listen.cmd",
    "dest": "t3listen.cmd",
    "kind": "tool",
-   "bytes": 26,
-   "sha256": "2a818c7c0471268de6b065ac20e08ff849a6262d07752160ee651a29286abcf5",
+   "bytes": 194,
+   "sha256": "ac2e21eef38832ce2330292c565c405d9c0442a03f6a8456245b5742a624e786",
    "targets": [
     "windows",
     "box"
@@ -270,15 +284,15 @@
    "path": "skills/t3-digest/SKILL.md",
    "dest": "t3-digest/SKILL.md",
    "kind": "skill",
-   "bytes": 3362,
-   "sha256": "5e8349b38f11642b50aecb6937b47f14150a98f879cc2cb1016f7d81a4648062"
+   "bytes": 3401,
+   "sha256": "8203f0dbcced2227557d546e0f2b16d87896de90f18e9d6a16014506615e80aa"
   },
   {
    "path": "skills/t3-event/SKILL.md",
    "dest": "t3-event/SKILL.md",
    "kind": "skill",
-   "bytes": 6264,
-   "sha256": "bd6cdad017de0a28f6a74d0bf33880646c4170827a194951906cdcf29ecb883c"
+   "bytes": 6435,
+   "sha256": "0d4998c1a11ed95a7d2b14ac302876a94bad11c03cd3ae5a9f318f6d34d5e03d"
   },
   {
    "path": "skills/t3-get-output/SKILL.md",
@@ -291,8 +305,8 @@
    "path": "skills/t3-getting-started/SKILL.md",
    "dest": "t3-getting-started/SKILL.md",
    "kind": "skill",
-   "bytes": 16029,
-   "sha256": "6101452b9de11e24f4aae0aefe14b025e43a5b50fc1413c7afb608ed83d02b39"
+   "bytes": 16762,
+   "sha256": "aef79be0af3e588cd07e041632b29dba285954996333e4c4e12f48b371efc2c0"
   },
   {
    "path": "skills/t3-handoff/SKILL.md",
@@ -305,8 +319,8 @@
    "path": "skills/t3-install-tools/SKILL.md",
    "dest": "t3-install-tools/SKILL.md",
    "kind": "skill",
-   "bytes": 63362,
-   "sha256": "dc7896175061faecec356e23a3ec6f202ac30e518880411db4140f2a1482542a"
+   "bytes": 64649,
+   "sha256": "da0dfbe77031ea6c3620192da59f4ba318a8d4c43be5432399e4b3ce33d46300"
   },
   {
    "path": "skills/t3-new-thread/SKILL.md",
@@ -319,8 +333,8 @@
    "path": "skills/t3-phone-answers/SKILL.md",
    "dest": "t3-phone-answers/SKILL.md",
    "kind": "skill",
-   "bytes": 21805,
-   "sha256": "b43eeedfed9f7b3fd6dba7e29b64d05cb8c7b9eecf1edfbc1fd822762b66be4a"
+   "bytes": 22063,
+   "sha256": "c7026bb489043282ab7e4ce72156d7972570a8f8534090ae7f393ba743e7dc00"
   },
   {
    "path": "skills/t3-pm-thread/SKILL.md",
@@ -333,29 +347,29 @@
    "path": "skills/t3-project-report/SKILL.md",
    "dest": "t3-project-report/SKILL.md",
    "kind": "skill",
-   "bytes": 1534,
-   "sha256": "3aab9ac6170d23789b084736f30a034f81993b767859f1376f3a22ae2f859601"
+   "bytes": 1547,
+   "sha256": "ac403c5d1f46faa32fac41ce0da31a0a3cb71374fae07f7246f38043febdaa08"
   },
   {
    "path": "skills/t3-project-tracker/SKILL.md",
    "dest": "t3-project-tracker/SKILL.md",
    "kind": "skill",
-   "bytes": 1738,
-   "sha256": "45b5733f3708b69998e7280b7808d8e1ad9d6105730d0bbe23e656bf1749b7fd"
+   "bytes": 1751,
+   "sha256": "9d088a68ac2c6e26f16afbd58ccf88ad53a53e4671f358c3db3ecc71a92db08e"
   },
   {
    "path": "skills/t3-reference/SKILL.md",
    "dest": "t3-reference/SKILL.md",
    "kind": "skill",
-   "bytes": 8705,
-   "sha256": "3b4fbdbb6446ef6e8a8c17beca81bc7faba84e5deb031b6f253728a8e95e1918"
+   "bytes": 8718,
+   "sha256": "956d0a88c4bb67d94fed7a05a7807ef1f4119b40fcc1e98672c49e6ac2036a80"
   },
   {
    "path": "skills/t3-routes/SKILL.md",
    "dest": "t3-routes/SKILL.md",
    "kind": "skill",
-   "bytes": 7533,
-   "sha256": "6d9fbda639e58a95b2590d1b4fd147e9ab711c7edb7c6b81141f1ab6c05b21db"
+   "bytes": 7559,
+   "sha256": "ee0dcb5b68340f5a8d7eb5bbfa71b188c93cfba7933cc99f47e8c127200ce581"
   },
   {
    "path": "skills/t3-save-learnings/SKILL.md",
@@ -368,8 +382,8 @@
    "path": "skills/t3-status/SKILL.md",
    "dest": "t3-status/SKILL.md",
    "kind": "skill",
-   "bytes": 3316,
-   "sha256": "9aee1df278f9ab7bb5d1d8a391ff12907c9a823fca9ae8ca01681270ec999783"
+   "bytes": 3329,
+   "sha256": "ecc0351e14576df69ae8a88a60ce3fe86593827448db883cf099160e129c3ae8"
   },
   {
    "path": "skills/t3-sync/SKILL.md",
@@ -396,8 +410,8 @@
    "path": "skills/t3-tots-rules/SKILL.md",
    "dest": "t3-tots-rules/SKILL.md",
    "kind": "skill",
-   "bytes": 21794,
-   "sha256": "e23b03821e043bd02edb8b89cee61fb1c1f1ac9278ce99b9dd07bb3075f24204"
+   "bytes": 21870,
+   "sha256": "e88b51ed96ce326d988c55256cf08fafb5a4c0cdde382ba8ea14661f2eeb7e6d"
   },
   {
    "path": "skills/t3-update/SKILL.md",
@@ -410,22 +424,22 @@
    "path": "skills/t3-usage/SKILL.md",
    "dest": "t3-usage/SKILL.md",
    "kind": "skill",
-   "bytes": 2612,
-   "sha256": "16095e7b58838f1a9e3f6bab72e546f1fe22061bb700278d5f23bd8254178e6c"
+   "bytes": 2625,
+   "sha256": "cbc64da4b121b7ea17d7440ede540ee01dbf87e72c78fcdbe6254c9679198f14"
   },
   {
    "path": "skills/t3-waiting/SKILL.md",
    "dest": "t3-waiting/SKILL.md",
    "kind": "skill",
-   "bytes": 4678,
-   "sha256": "a6559e698f2f6f40b26a32b7e4b8eeea5f60568d1f85340258acf91cdda56d16"
+   "bytes": 4704,
+   "sha256": "918bfbd970564639c8bb9c3294f7f721e95cd332245ea118db246abcf1ca7d9f"
   },
   {
    "path": "skills/t3-watch/SKILL.md",
    "dest": "t3-watch/SKILL.md",
    "kind": "skill",
-   "bytes": 7327,
-   "sha256": "89dc3834811becd6fe0fb526a84b747a72a3dfdd00c491ab9d73028852496347"
+   "bytes": 7353,
+   "sha256": "4e601a614565d217876724edc0ed7a187014f525c419ec005d3cf50c5dc488a8"
   }
  ]
 }
