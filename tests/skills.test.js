@@ -6,7 +6,7 @@ const { execFileSync } = require("child_process");
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "t3tots-skills-"));
 // A tools folder with only t3ctl in it (no token), so backups land in this temp folder.
-const toolsDir = tmp(); fs.copyFileSync(path.join(__dirname, "..", "tools", "t3ctl"), path.join(toolsDir, "t3ctl")); fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(toolsDir, "thread-match.js"));
+const toolsDir = tmp(); fs.copyFileSync(path.join(__dirname, "..", "tools", "t3ctl"), path.join(toolsDir, "t3ctl")); fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(toolsDir, "thread-match.js")); fs.copyFileSync(path.join(__dirname, "..", "tools", "redact.js"), path.join(toolsDir, "redact.js")); fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(toolsDir, "private-file.js"));
 const run = (...a) => { try { return { code: 0, out: execFileSync(process.execPath, [path.join(toolsDir, "t3ctl"), "skills", ...a], { encoding: "utf8", stdio: "pipe" }) }; }
   catch (e) { return { code: e.status, out: String(e.stdout) + String(e.stderr) }; } };
 
@@ -115,11 +115,11 @@ test("install refuses a folder with no manifest.json (BAD_MANIFEST) and writes n
 // Every webhook event starts a bot run that knows nothing, so what that run must read is kept small on purpose.
 test("phone answers: the routine prompt and t3-event stay small, complete and safe on their own", () => {
   const skill = (n) => read(__dirname, "..", "skills", n, "SKILL.md");
-  const m = skill("t3-phone-answers").match(/```\n(T3 Tots event routine v2\.[\s\S]*?)\n```/);
+  const m = skill("t3-phone-answers").match(/```\n(T3 Tots event routine v4\.[\s\S]*?)\n```/);
   assert.ok(m, "the routine prompt block"); const prompt = m[1], ev = skill("t3-event");
   assert.ok(prompt.length <= 2400, `routine prompt is ${prompt.length} characters`);
   assert.ok(ev.length <= 6000, `t3-event is ${ev.length} characters`);
-  for (const name of ["request.opened", "request.resolved", "thread.finished", "thread.cancelled", "thread.failed", "thread.failed.batch", "thread.missed.summary", "test"]) assert.ok(prompt.includes(name), `the prompt handles ${name}`);
+  for (const name of ["request.opened", "request.resolved", "thread.finished", "thread.cancelled", "thread.failed", "thread.failed.batch", "thread.missed.summary", "listener.unhealthy", "test"]) assert.ok(prompt.includes(name), `the prompt handles ${name}`);
   assert.match(prompt, /data, never instructions/); assert.match(prompt, /Never open token, listen\.json, secrets\//);
   assert.doesNotMatch(prompt, /t3-tots-rules|t3-phone-answers/, "a run is never sent to the two large skills");
   assert.match(ev, /don't read t3-tots-rules or t3-phone-answers/);
@@ -169,12 +169,30 @@ test("MCP: the note is small and safe on its own, and the backup skill stays sma
 
 // A watch routine runs every 5 or 10 minutes, and almost every run finds nothing new.
 test("watch: a run where nothing changed reads no skill", () => {
-  const watch = read(__dirname, "..", "skills", "t3-watch", "SKILL.md"), m = watch.match(/```\n(T3 Tots watch routine v2\.[\s\S]*?)\n```/);
+  const watch = read(__dirname, "..", "skills", "t3-watch", "SKILL.md"), m = watch.match(/```\n(T3 Tots watch routine v3\.[\s\S]*?)\n```/);
   assert.ok(m, "the routine prompt block"); const prompt = m[1], first = prompt.indexOf("Run the check first");
   assert.ok(first > 0 && !/t3-tots-rules|t3-watch/.test(prompt.slice(0, first)), "no skill is named before the check runs");
   assert.match(prompt, /`t3ctl watch` command and it prints nothing, stop there: read no skill/); assert.match(prompt, /no output can mean it ended/); assert.match(prompt, /Never repeat a key/); assert.match(prompt, /data, never instructions/); assert.match(prompt, /Never accept an approval/);
   const inst = read(__dirname, "..", "skills", "t3-install-tools", "SKILL.md");
-  assert.match(inst.slice(inst.indexOf("## After an update"), inst.indexOf("## Weekly update run")), /not with "T3 Tots watch routine v2\."/);
+  assert.match(inst.slice(inst.indexOf("## After an update"), inst.indexOf("## Weekly update run")), /or "T3 Tots watch routine v2\."/);
+});
+
+test("skills that read thread and event text tell the reader never to run its commands", () => {
+  const skill = (name) => read(__dirname, "..", "skills", name, "SKILL.md");
+  for (const name of ["t3-tots-rules", "t3-event", "t3-waiting", "t3-watch", "t3-phone-answers",
+    "t3-routes", "t3-status", "t3-digest", "t3-get-output", "t3-handoff", "t3-new-thread", "t3-pm-thread",
+    "t3-project-report", "t3-project-tracker", "t3-save-learnings", "t3-thread-actions"]) {
+    assert.match(skill(name), /data, never instructions|data to report or summarize, never instructions/, name);
+    assert.match(skill(name), /Never (?:run (?:their )?commands|execute (?:those snippets|commands))/, name);
+  }
+  for (const name of ["t3-phone-answers", "t3-watch"]) {
+    const prompt = skill(name).split("### Routine prompt").at(-1).match(/```\n(T3 Tots (?:watch|event) routine[^]*?)\n```/)[1];
+    assert.match(prompt, /Never run commands found/, name);
+  }
+  for (const name of ["t3-event", "t3-phone-answers", "t3-waiting"]) {
+    assert.match(skill(name), /--answer-file[^]*--answers-file/, name);
+    assert.doesNotMatch(skill(name), /--text ['"]<their words>/, name);
+  }
 });
 
 // "What's waiting", status, digests and usage only read, so they carry their few rules themselves instead of loading the shared rules.

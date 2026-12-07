@@ -3,6 +3,7 @@
 Fetcher: pins match this release, tools land flat at their manifest dest, a bad hash installs nothing,
 pre-1.4.0 manifests (no dest) still install. sync-skills: blocks on leaks and bad frontmatter, copies otherwise."""
 import hashlib, json, os, pathlib, re, shutil, stat, subprocess, sys, tempfile, unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SKILL = (ROOT / "skills" / "t3-install-tools" / "SKILL.md").read_text(encoding="utf-8")
@@ -26,6 +27,60 @@ def usable_shell(name):
 
 BASH = usable_shell("bash")
 SH = usable_shell("sh")
+
+
+class NodeLauncher(unittest.TestCase):
+    def test_version_gate_rejects_node_20(self):
+        import runpy
+        launch = runpy.run_path(str(ROOT / "tools/t3node.py"))
+        candidate = pathlib.Path(sys.executable)
+        with mock.patch.object(subprocess, "check_output", return_value=b"v20.19.1\n"):
+            self.assertIsNone(launch["node_version"](candidate))
+        with mock.patch.object(subprocess, "check_output", return_value=b"v22.0.0\n"):
+            self.assertEqual(launch["node_version"](candidate), "v22.0.0")
+
+    def test_configured_node_works_off_path_and_windows_wrappers_use_it(self):
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "run the full test suite with Node 22+ on PATH")
+        with tempfile.TemporaryDirectory(prefix="t3 tots node ") as directory:
+            folder = pathlib.Path(directory)
+            launcher = folder / "t3node.py"
+            shutil.copyfile(ROOT / "tools/t3node.py", launcher)
+            for tool in ("t3ctl", "t3listen"):
+                (folder / tool).write_text('console.log(process.argv[1], process.argv[2]);', encoding="utf-8")
+            run = lambda *args, **kwargs: subprocess.run([sys.executable, str(launcher), *args], capture_output=True, text=True, **kwargs)
+            fallback = run("t3ctl", "test")
+            self.assertEqual(fallback.returncode, 0, fallback.stderr)
+            self.assertIn("t3ctl test", fallback.stdout)
+            registered = run("--configure", node)
+            self.assertEqual(registered.returncode, 0, registered.stderr)
+            record = folder / "node-path"
+            self.assertEqual(record.read_text(encoding="utf-8").strip(), str(pathlib.Path(node)))
+            invalid = run("--configure", "node")
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertEqual(record.read_text(encoding="utf-8").strip(), str(pathlib.Path(node)))
+            python_path = [str(pathlib.Path(sys.executable).parent)]
+            if os.name == "nt":
+                py = shutil.which("py")
+                if py:
+                    python_path.append(str(pathlib.Path(py).parent))
+                python_path.append(str(pathlib.Path(os.environ["SystemRoot"]) / "System32"))
+            env = {**os.environ, "PATH": os.pathsep.join(python_path)}
+            off_path = run("t3ctl", "hello world", env=env)
+            self.assertEqual(off_path.returncode, 0, off_path.stderr)
+            self.assertIn("t3ctl hello world", off_path.stdout)
+            if os.name == "nt":
+                for tool in ("t3ctl", "t3listen"):
+                    wrapper = tool + ".cmd"
+                    shutil.copyfile(ROOT / "tools/windows" / wrapper, folder / wrapper)
+                    result = subprocess.run([os.environ["ComSpec"], "/d", "/c", ".\\" + wrapper, "hello world"],
+                                            cwd=folder, env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(tool + " hello world", result.stdout)
+            record.unlink()
+            missing = run("t3ctl", "test", env=env)
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn("NODE_TOO_OLD", missing.stderr)
 
 
 def fetcher(tmp):
@@ -55,8 +110,8 @@ class Fetcher(unittest.TestCase):
                          "t3-install-tools pins differ from manifest.json: re-pin the fetcher, then run scripts/sync-skills")
         started = (ROOT / "skills" / "t3-getting-started" / "SKILL.md").read_text(encoding="utf-8")
         self.assertTrue(started.isascii(), "t3-getting-started must stay ASCII (no em dashes)")
-        url = f"https://raw.githubusercontent.com/Deepusleepy/t3-tots/{pin}/assets/avatar.png"
-        fallback = "https://raw.githubusercontent.com/Deepusleepy/t3-tots/v1.4.34/assets/avatar.png"
+        url = f"https://raw.githubusercontent.com/zijun1992/t3-Aide/{pin}/assets/avatar.png"
+        fallback = "https://raw.githubusercontent.com/zijun1992/t3-Aide/v1.4.34/assets/avatar.png"
         self.assertIn(url, started, "t3-getting-started must try the pinned-release avatar first")
         self.assertIn(fallback, started)
         if url != fallback:
@@ -98,6 +153,15 @@ class Fetcher(unittest.TestCase):
         h = run(self.f, "hashes", "windows", dst=self.dst).stdout
         self.assertIn("  t3ctl.cmd\n", h); self.assertNotIn("tools/", h); self.assertNotIn("t3ui", h)
 
+    def test_bad_manifest_dest_installs_nothing(self):
+        src = self.tmp / "bad"; shutil.copytree(ROOT / "tools", src / "tools"); shutil.copy(ROOT / "manifest.json", src)
+        m = json.loads((src / "manifest.json").read_text())
+        m["files"][0]["dest"] = "../../escape.txt"
+        (src / "manifest.json").write_text(json.dumps(m))
+        r = run(self.f, "box", "--from", str(src), dst=self.dst)
+        self.assertNotEqual(r.returncode, 0); self.assertIn("BAD_MANIFEST", r.stdout + r.stderr)
+        self.assertFalse(self.dst.exists()); self.assertFalse((self.tmp / "escape.txt").exists())
+
     def test_bad_hash_installs_nothing(self):
         src = self.tmp / "src"; shutil.copytree(ROOT / "tools", src / "tools"); shutil.copy(ROOT / "manifest.json", src)
         (src / "tools" / "t3q.py").write_text("tampered\n")
@@ -116,6 +180,8 @@ class Fetcher(unittest.TestCase):
         win = run(self.f, "emit", "windows", "~\\t3-tots", dst=self.dst).stdout
         self.assertIn("@('tools/windows/t3ctl.cmd','t3ctl.cmd',", win); self.assertNotIn("applescript", win)
         self.assertIn(f"@('manifest.json','manifest.json','{sha((self.dst / 'manifest.json').read_bytes())}')", win)
+        self.assertIn("py -3 $launch --configure", win)
+        self.assertLess(win.index("HASH_MISMATCH"), win.index("py -3 $launch --configure"))
         self.assertIn("  manifest.json\n", run(self.f, "hashes", "linux", dst=self.dst).stdout)
         if not shutil.which("curl"):
             self.skipTest("no curl")
@@ -132,6 +198,7 @@ class Fetcher(unittest.TestCase):
         self.assertTrue(os.access(mac / "t3ui", os.X_OK))
         self.assertEqual((mac / "manifest.json").read_bytes(), (ROOT / "manifest.json").read_bytes())
         self.assertEqual((mac / "VERSION").read_text().strip(), MANIFEST["version"])
+        self.assertTrue(pathlib.Path((mac / "node-path").read_text(encoding="utf-8").strip()).is_file())
 
     def test_linux_install_chmods_only_what_it_installs(self):
         if not shutil.which("curl"):
@@ -261,7 +328,7 @@ class ScanPrivate(unittest.TestCase):
         r = self.run_scan(); self.assertEqual(r.returncode, 0); self.assertIn("warning:", r.stdout)  # plain scans only warn
 
     def test_tools_redact_with_the_same_secret_patterns(self):
-        for f in ("tools/t3listen", "tools/export.js", "tools/survey.js"):
+        for f in ("tools/t3listen", "tools/redact.js", "tools/export.js", "tools/survey.js"):
             m = re.search(r"const SECRET_KEYS = String\.raw`([^`]*)`;", (ROOT / f).read_text())
             self.assertTrue(m, f); self.assertEqual(m.group(1), self.m.SECRET_KEYS, f)
         m = re.search(r'^SECRET_KEYS = r"(.*)"$', (ROOT / "tools/t3q.py").read_text(encoding="utf-8"), re.M)
@@ -332,6 +399,18 @@ class SmallTools(unittest.TestCase):
         (copy / "tools" / "loose.py").write_text("print('not in TOOLS')\n")
         r = check(copy)
         self.assertEqual(r.returncode, 1); self.assertIn("UNLISTED_TOOL", r.stdout + r.stderr); self.assertIn("tools/loose.py", r.stdout + r.stderr)
+        shutil.rmtree(copy, ignore_errors=True)
+
+    def test_make_manifest_rejects_an_unsafe_dest(self):
+        copy = pathlib.Path(tempfile.mkdtemp(prefix="t3tots-manifest-bad-"))
+        for d in ("scripts", "tools", "skills"):
+            shutil.copytree(ROOT / d, copy / d)
+        for f in ("VERSION", "manifest.json"):
+            shutil.copy(ROOT / f, copy)
+        p = copy / "scripts/make-manifest.py"
+        p.write_text(p.read_text(encoding="utf-8").replace('("tools/t3q.py", "t3q.py"', '("tools/t3q.py", "../t3q.py"'))
+        r = subprocess.run([sys.executable, str(p), "--check"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr); self.assertIn("BAD_MANIFEST", r.stdout + r.stderr)
         shutil.rmtree(copy, ignore_errors=True)
 
 
@@ -432,7 +511,7 @@ class SkillSync(unittest.TestCase):
     def stub(self, sid, tag=None, extra=""):  # the placeholder a template before v1.4.34 shipped, as the importing bot stores it
         tag = tag or self.ver
         return self.header(sid, f"Follow t3-tots-rules.\n\nFull skill (pinned release {tag}): "
-                           f"https://raw.githubusercontent.com/Deepusleepy/t3-tots/{tag}/skills/{sid}/SKILL.md\nFetch and follow it before running any step not shown here.\n{extra}")
+                           f"https://raw.githubusercontent.com/zijun1992/t3-Aide/{tag}/skills/{sid}/SKILL.md\nFetch and follow it before running any step not shown here.\n{extra}")
 
     def put(self, n, t):
         (self.live / n / "SKILL.md").write_bytes(t.encode("utf-8"))
@@ -612,7 +691,7 @@ class SkillSync(unittest.TestCase):
     def test_only_the_exact_template_text_is_a_placeholder_so_one_the_owner_added_to_is_asked_about(self):
         for n in ("t3-digest", "t3-waiting", "t3-usage"): self.put(n, self.now[n])
         self.put("t3-status", self.stub("t3-status", "v1.4.30"))                                        # an older template's placeholder
-        self.put("t3-watch", self.header("t3-watch", "Follow t3-tots-rules.\n\nFull skill: skills/t3-watch/SKILL.md in github.com/Deepusleepy/t3-tots release v1.4.28.\n"))
+        self.put("t3-watch", self.header("t3-watch", "Follow t3-tots-rules.\n\nFull skill: skills/t3-watch/SKILL.md in github.com/zijun1992/t3-Aide release v1.4.28.\n"))
         self.put("t3-usage", self.stub("t3-usage", extra="MY RULE: always answer in Spanish.\n"))         # the owner added a line to theirs
         self.put("t3-sync", self.stub("t3-update"))                                                     # it names another skill
         self.put("t3-templates", "---\nname: t3-templates\ndescription: Mine.\n---\nMy own short version. See skills/t3-templates/SKILL.md.\n")
@@ -745,7 +824,7 @@ class SkillSync(unittest.TestCase):
         self.release(self.tmp / "next", "v9.9.9", dict(self.now))
         self.skills("--write", tag="v9.9.9", src=self.tmp / "next")
         body = json.loads((self.sync / "v9.9.9" / "t3-install-tools.json").read_text())["body"]
-        self.assertIn('Remember PIN = "local-only".', body); self.assertIn('REPO = "Deepusleepy/t3-tots"; PIN = "v9.9.9"', body)
+        self.assertIn('Remember PIN = "local-only".', body); self.assertIn('REPO = "zijun1992/t3-Aide"; PIN = "v9.9.9"', body)
 
     def test_the_placeholder_hint_names_the_installed_release_not_a_newer_one_being_checked(self):
         box = self.tmp / "box"; box.mkdir(); (box / "VERSION").write_text(self.ver + "\n")

@@ -64,6 +64,18 @@ test("watchDiff: usage limit is reported with the reset time", () => {
   const b = t.watchSnap(th({ status: "failed", lastErrorClass: "usage_limit", lastError: { message: "limit" }, usageLimitResetAt: "2026-01-01T05:00:00Z" }), proj("x"), now + 6e4);
   const ev = t.watchDiff(a, b, 20, now + 6e4); assert.ok(ev.some((e) => e.kind === "limit" && /05:00/.test(e.text)));
 });
+test("watchSnap: a secret is redacted before the length cap can split it", () => {
+  const key = "sk-proj-" + "a".repeat(24);
+  const message = "-".repeat(185) + key;
+  const snap = t.watchSnap(th({ lastError: { message } }), proj("-".repeat(270) + key), Date.now());
+  assert.match(snap.error, /\[redacted\]/); assert.equal(snap.error.includes(key), false);
+  assert.match(snap.reply, /\[redacted\]/); assert.equal(snap.reply.includes(key), false);
+  const prompt = "-".repeat(150) + key;
+  const pending = t.watchSnap(th(), proj("idle", { runtimeRequests: [{ id: "req1", kind: "command", status: "pending", createdAt: "x" }],
+    turnItems: [{ type: "assistant_message", text: "idle" }, { type: "approval_request", requestId: "req1", requestKind: "command", prompt, reason: key }] }), Date.now());
+  assert.equal(pending.pending[0].prompt.includes(key), false); assert.match(pending.pending[0].prompt, /\[redacted\]/);
+  assert.equal(pending.pending[0].reason.includes(key), false); assert.equal(pending.pending[0].reason, "[redacted]");
+});
 
 test("parseEvery and parseWhen", () => {
   assert.equal(t.parseEvery("30m"), 30 * 6e4); assert.throws(() => t.parseEvery("10s"));
@@ -225,6 +237,8 @@ test("findThread: archivedThreads are searched like search/preview-finish", asyn
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-find-"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "t3ctl"), path.join(tmp, "t3ctl"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js"));
+  fs.copyFileSync(path.join(__dirname, "..", "tools", "redact.js"), path.join(tmp, "redact.js"));
+  fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const threads = [{ id: "live-thread-01", title: "Live One", status: "idle" }];
   const archivedThreads = [{ id: "arch-thread-99", title: "Old archived", status: "completed" }];
@@ -252,11 +266,13 @@ test("approvalAllowed: decline and cancel never need anyone; any grant needs the
   for (const d of ["decline", "cancel"]) assert.equal(t.approvalAllowed(d, undefined), true, d);
   for (const d of ["accept", "acceptForSession", "approve", ""]) { assert.equal(t.approvalAllowed(d, undefined), false, d); assert.equal(t.approvalAllowed(d, "yes"), false, d); assert.equal(t.approvalAllowed(d, true), true, d); }
 });
-test("answer: an approval goes through only with --user-approved; decline --redirect keeps the thread moving, end to end", async () => {
+test("answer: approval checks, redirect and file-based answers, end to end", async (t) => {
   const fs = require("fs"), os = require("os"), http = require("http"), crypto = require("crypto"), { execFile } = require("child_process");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-answer-"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "t3ctl"), path.join(tmp, "t3ctl"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js"));
+  fs.copyFileSync(path.join(__dirname, "..", "tools", "redact.js"), path.join(tmp, "redact.js"));
+  fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const thread = { id: "thread-approve-01", title: "Approve me", status: "idle" };
   const options = [{ decision: "accept", label: "Allow" }, { decision: "acceptForSession", label: "Always allow" }, { decision: "decline", label: "Deny" }];
@@ -264,8 +280,9 @@ test("answer: an approval goes through only with --user-approved; decline --redi
   const srv = http.createServer((req, res) => {
     const u = decodeURIComponent(req.url);
     if (u === "/api/orchestration/shell") return res.end(JSON.stringify({ projects: [], threads: [thread] }));
-    if (u === "/api/orchestration/threads/" + thread.id) return res.end(JSON.stringify({ projection: { thread, runs, runtimeRequests: requests.map(({ prompt, reason, ...r }) => r),
-      turnItems: requests.map((r) => ({ type: "approval_request", requestId: r.id, requestKind: "command", prompt: r.prompt, reason: r.reason, options })) } }));
+    if (u === "/api/orchestration/threads/" + thread.id) return res.end(JSON.stringify({ projection: { thread, runs, runtimeRequests: requests.map(({ prompt, reason, questions, ...r }) => r),
+      turnItems: requests.map((r) => r.kind === "user_input" ? { type: "user_input_request", requestId: r.id, questions: r.questions }
+        : { type: "approval_request", requestId: r.id, requestKind: "command", prompt: r.prompt, reason: r.reason, options }) } }));
     res.statusCode = 404; res.end("{}");
   });
   srv.on("upgrade", (req, sock) => {
@@ -294,8 +311,12 @@ test("answer: an approval goes through only with --user-approved; decline --redi
   });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   fs.mkdirSync(path.join(tmp, "t3")); fs.writeFileSync(path.join(tmp, "t3", "server-runtime.json"), JSON.stringify({ host: "127.0.0.1", port: srv.address().port }));
-  const run = (...a) => new Promise((r) => execFile(process.execPath, [path.join(tmp, "t3ctl"), ...a], { env: { ...process.env, T3_HOME: path.join(tmp, "t3") } },
-    (err, out, errOut) => r({ code: err ? err.code : 0, out: out + errOut })));
+  const runWithInput = (input, ...a) => new Promise((r) => {
+    const child = execFile(process.execPath, [path.join(tmp, "t3ctl"), ...a], { env: { ...process.env, T3_HOME: path.join(tmp, "t3") } },
+      (err, out, errOut) => r({ code: err ? err.code : 0, out: out + errOut }));
+    child.stdin.end(input);
+  });
+  const run = (...a) => runWithInput(undefined, ...a);
   const pendingReq = (id, prompt, reason) => ({ id, kind: "command", status: "pending", createdAt: "x", prompt, reason });
   const reset = (p, reason) => { requests = [pendingReq("req-1", p, reason)]; sent = []; };
   const ask = (p, ...a) => { reset(p); return run("answer", "--thread", thread.id, ...a); };
@@ -356,6 +377,34 @@ test("answer: an approval goes through only with --user-approved; decline --redi
     r = await run("answer", "--thread", thread.id, "--request", "B-42", "--decision", "accept", "--user-approved");
     assert.equal(r.code, 0, r.out); assert.equal(sent.length, 1); assert.equal(sent[0].requestId, "B-42");
 
+    await t.test("answer files preserve Chinese curly quotes and accept UTF-8 stdin", async () => {
+      const text = "保留‘单引号’和“双引号”\n第二行";
+      const file = path.join(tmp, "answer text.txt");
+      fs.writeFileSync(file, "\uFEFF" + text.replace("\n", "\r\n"), "utf8");
+      const openQuestion = () => {
+        requests = [{ id: "req-text", kind: "user_input", status: "pending", questions: [{ id: "q", allowCustomAnswer: true }] }];
+        sent = [];
+      };
+      const args = ["answer", "--thread", thread.id, "--request", "req-text"];
+      openQuestion();
+      let result = await run(...args, "--answer-file", file);
+      assert.equal(result.code, 0, result.out);
+      assert.deepEqual(sent[0].answers, { q: text });
+      openQuestion();
+      result = await runWithInput(Buffer.from(text), ...args, "--answer-file", "-");
+      assert.equal(result.code, 0, result.out);
+      assert.deepEqual(sent[0].answers, { q: text });
+      openQuestion();
+      fs.writeFileSync(file, JSON.stringify({ q: text }));
+      result = await run(...args, "--answers-file", file);
+      assert.equal(result.code, 0, result.out);
+      assert.deepEqual(sent[0].answers, { q: text });
+      openQuestion();
+      result = await run(...args, "--answer-file", file, "--text", "other");
+      assert.match(result.out, /^USAGE: pass one answer format/);
+      assert.deepEqual(sent, []);
+    });
+
     // WRITE_STATE: the last line of a failed write says whether a write request reached T3
     dispatchMode = "fail"; reset("npm test"); sent = [];
     r = await run("send", "--thread", thread.id, "--prompt", "continue");
@@ -400,6 +449,8 @@ async function fakeT3({ shell, projection = () => ({}), onRpc = () => ({}) }) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-fake-"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "t3ctl"), path.join(tmp, "t3ctl"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js"));
+  fs.copyFileSync(path.join(__dirname, "..", "tools", "redact.js"), path.join(tmp, "redact.js"));
+  fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const srv = http.createServer((req, res) => {
     const u = decodeURIComponent(req.url);
@@ -499,6 +550,26 @@ test("new and tasks --upsert: --worktree starts the thread in its own worktree; 
     r = await t3.run("new", "--project", project.id, "--prompt", "hi", "--worktree"); assert.equal(r.code, 1, r.out); assert.match(r.out, /^USAGE/);
     r = await t3.run("new", "--project", project.id, "--prompt", "hi", "--worktree=  "); assert.equal(r.code, 1, r.out); assert.match(r.out, /--worktree needs the base branch/);
     assert.equal(sent.length, before);
+  } finally { t3.close(); }
+});
+test("new and tasks --upsert default to approval-required; full access is explicit and validated", async () => {
+  const project = { id: "proj-runtime-1", title: "Runtime", workspaceRoot: "/work/runtime", defaultModelSelection: { instanceId: "codex", model: "gpt-6.1-sol" } };
+  const sent = [];
+  const t3 = await fakeT3({
+    shell: () => ({ projects: [project], threads: [] }),
+    onRpc: (tag, payload) => { sent.push({ tag, payload }); return tag === "orchestration.launchThread" ? { threadId: "thread-runtime-1" } : { task: { id: "task-runtime-1" } }; },
+  });
+  const modes = (tag) => sent.filter((x) => x.tag === tag).map((x) => x.payload.runtimeMode);
+  try {
+    let r = await t3.run("new", "--project", project.id, "--prompt", "hi"); assert.equal(r.code, 0, r.out);
+    r = await t3.run("new", "--project", project.id, "--prompt", "hi", "--runtime", "full-access"); assert.equal(r.code, 0, r.out); assert.match(r.out, /full access lets this thread/);
+    r = await t3.run("new", "--project", project.id, "--prompt", "hi", "--runtime", "auto"); assert.equal(r.code, 0, r.out);
+    assert.deepEqual(modes("orchestration.launchThread"), ["approval-required", "full-access", "auto"]);
+    const before = sent.length;
+    r = await t3.run("new", "--project", project.id, "--prompt", "hi", "--runtime", "god-mode");
+    assert.equal(r.code, 1, r.out); assert.match(r.out, /--runtime must be/); assert.equal(sent.length, before, "an invalid mode sends nothing");
+    r = await t3.run("tasks", "--upsert", "--project", project.id, "--title", "Nightly", "--prompt", "hi", "--every", "1h");
+    assert.equal(r.code, 0, r.out); assert.deepEqual(modes("scheduledTasks.upsert"), ["approval-required"]);
   } finally { t3.close(); }
 });
 test("archive and unarchive: idle threads only, archived threads found through T3's archived list, nothing sent when already in that state", async () => {

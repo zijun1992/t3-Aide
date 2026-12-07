@@ -32,7 +32,7 @@ jobs:
       - name: Syntax
         shell: bash
         run: |
-          for f in tools/t3ctl tools/t3listen tools/thread-match.js tools/export.js tools/survey.js; do node --check "$f"; done
+          for f in tools/t3ctl tools/t3listen tools/thread-match.js tools/redact.js tools/private-file.js tools/export.js tools/survey.js; do node --check "$f"; done
       - name: Node tests
         shell: bash
         run: node --test tests/*.test.js

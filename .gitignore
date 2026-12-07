@@ -1,5 +1,6 @@
 # Local state the tools write next to themselves. Never commit these.
 token
+node-path
 listen.json
 listen-*.json
 *-state.json
