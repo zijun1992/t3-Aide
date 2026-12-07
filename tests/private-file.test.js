@@ -182,7 +182,38 @@ test("state, logs, watch state, prompts and copied files all use the private hel
   const read = (f) => fs.readFileSync(path.join(__dirname, "..", "tools", f), "utf8");
   const t3ctl = read("t3ctl"), t3listen = read("t3listen");
   for (const needle of ["writePrivate(HERE", "writePrivate(STARTED", "writePrivate(f, text)", "copyPrivate(f.path, dst)", "writePrivate(sf"]) assert.ok(t3ctl.includes(needle), needle);
+  assert.ok(!/function withFileLock\b/.test(t3ctl), "t3ctl reuses shared withFileLock from private-file.js");
   for (const needle of ["writePrivate(CONF", "writePrivate(STATE", "appendPrivate(LOG"]) assert.ok(t3listen.includes(needle), needle);
   assert.ok(read("export.js").includes("writePrivate("), "export.js --out uses writePrivate");
   assert.match(t3listen, /const sh = \([^)]*\) => cp\.execFileSync\([^)]*windowsHide:\s*true/, "t3listen sh() hides console windows");
+});
+
+test("appendPrivate serializes concurrent processes and rotation without clobbering lines", async () => {
+  const { spawn } = require("child_process");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3private-concurrent-"));
+  const log = path.join(tmp, "listen.log");
+  const helper = path.join(__dirname, "..", "tools", "private-file");
+  const workers = 5, perWorker = 10;
+  try {
+    const runWorker = (id) => new Promise((resolve, reject) => {
+      const code = `const { appendPrivate } = require(${JSON.stringify(helper)});
+        for (let i = 0; i < ${perWorker}; i++) appendPrivate(${JSON.stringify(log)}, "w${id}-" + i + "\\n");`;
+      const child = spawn(process.execPath, ["-e", code], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      let err = ""; child.stderr.on("data", (d) => { err += d; });
+      child.once("exit", (c) => (c === 0 ? resolve() : reject(new Error(`worker ${id} exit ${c}: ${err}`))));
+    });
+    await Promise.all(Array.from({ length: workers }, (_, i) => runWorker(i)));
+    const lines = fs.readFileSync(log, "utf8").trim().split(/\r?\n/);
+    assert.equal(lines.length, workers * perWorker, "every line from every concurrent process survived");
+    for (let w = 0; w < workers; w++) for (let i = 0; i < perWorker; i++) {
+      assert.ok(lines.includes(`w${w}-${i}`), `missing w${w}-${i}`);
+    }
+    assert.equal(fs.existsSync(`${log}.lock`), false, "lock file cleaned up");
+
+    // Atomic rotation via maxBytes moves old log to .1 and starts a fresh private log
+    appendPrivate(log, "after-rotate\n", { maxBytes: 10 });
+    assert.equal(fs.readFileSync(log, "utf8"), "after-rotate\n");
+    assert.ok(fs.existsSync(`${log}.1`), "rotated backup exists");
+    assert.equal(fs.readFileSync(`${log}.1`, "utf8").trim().split(/\r?\n/).length, workers * perWorker);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });

@@ -23,11 +23,11 @@ Start with [t3-getting-started](skills/t3-getting-started/SKILL.md). Install and
 | Tool | Where | What |
 |---|---|---|
 | `t3q.py` | all | Read-only T3 DB queries. No token. |
-| `t3ctl` | all | Local API client and `skills` installer. `python3 t3node.py t3ctl` prints usage. |
+| `t3ctl` | all | Local API client and `skills` installer. `python3 t3node.py t3ctl` prints usage; `--version` prints `VERSION`. |
 | `t3node.py` | all | Runs the Node tools using the executable recorded during setup. |
 | `t3listen` | all | Optional. Pushes questions and run ends to your webhook. |
 | `thread-match.js` | all | Shared thread lookup used by `t3ctl` and `t3listen`. Not run on its own. |
-| `redact.js` | all | Shared output redaction used by `t3ctl`. Not run on its own. |
+| `redact.js` | all | Shared output redaction used by `t3ctl`, `t3listen`, `export.js` and `survey.js`. Not run on its own. |
 | `private-file.js` | all | Private atomic writes for generated state, logs, prompts and copies. Not run on its own. |
 | `export.js`, `survey.js` | all | Redacted export and activity survey. |
 | `t3ui` + `ui-*.applescript` | macOS | UI fallback if the local API is down (needs Accessibility). |
@@ -73,7 +73,7 @@ The installer records the absolute path to Node 22+ in `node-path` next to the t
 
 When T3 stops answering on an open connection and Node's WebSocket never finishes closing, the listener exits with code 1 within about two minutes. A separate watchdog exits with code 1 after 10 minutes with no T3 protocol messages while T3 is running (it pauses when T3 Code is closed or waiting on a rejected token). It also covers startup, stalled connections, and repeated failed reconnects. Set `watchdogMinutes` in `listen.json` or override it with `T3LISTEN_WATCHDOG_MS` in the listener process environment. The watchdog logs `T3_NO_ACTIVITY` and exits immediately. Open-socket failures and more than 3 starts in an hour can post a `listener.unhealthy` event, at most once an hour. `python3 t3node.py t3listen status` shows `last alive`, the last message from T3, and the starts in the last hour.
 
-On Windows `t3listen install` writes a small `t3listen-hidden.vbs` launcher (no secrets) and registers a logon task that runs it through `wscript.exe` (a GUI-subsystem host, so Windows Terminal does not open a blank tab while the supervisor's exit code still returns to Task Scheduler). The supervisor restarts failed runs indefinitely, waiting 5 seconds after the first crash, doubling up to 5 minutes and resetting the delay after a run of at least 15 minutes, and records each restart in `listen.log`. Task Scheduler separately retries the supervisor every minute up to 255 times. If Task Scheduler refuses, the Startup shortcut fallback launches the same `wscript.exe` supervisor launcher at sign-in without a console window. The macOS LaunchAgent and Linux systemd unit restart a failed listener, and the new listener catches up on missed events.
+On Windows `t3listen install` stops any existing listener before writing a small `t3listen-hidden.vbs` launcher (no secrets; forwards `T3_HOME` / `T3CODE_HOME` when set at install time) and registers a logon task that runs it through `wscript.exe` (a GUI-subsystem host, so Windows Terminal does not open a blank tab while the supervisor's exit code still returns to Task Scheduler). The supervisor restarts failed runs indefinitely, waiting 5 seconds after the first crash, doubling up to 5 minutes and resetting the delay after a run of at least 15 minutes, and records each restart in `listen.log`. Task Scheduler separately retries the supervisor every minute up to 255 times. If Task Scheduler refuses, the Startup shortcut fallback launches the same `wscript.exe` supervisor launcher at sign-in without a console window. The macOS LaunchAgent and Linux systemd unit restart a failed listener, and the new listener catches up on missed events.
 
 The listener allows 20 seconds for HTTP requests, with shorter defaults for its token probe (5 seconds) and setup project lookup (8 seconds). Set `T3LISTEN_FETCH_TIMEOUT_MS` in the listener process environment to override those deadlines. Webhook timeouts enter the existing delivery retry policy.
 
@@ -87,7 +87,7 @@ Set `"suppressWhileActive": true` in `listen.json` to skip automatic webhook not
 
 Suppression drops events permanently, including unanswered questions: if you leave before answering a suppressed question, it is not sent to your phone later. The receiver gets no POST for suppressed events, so its delegated-mode actions, such as answering a question or arming resume-at-reset, do not run for those events. The listener's own auto-resume logic is unchanged.
 
-This checks the local macOS desktop app across all threads, without reading window titles or thread text. Windows, Linux, browser-only sessions, activity on another device and failed presence checks retain normal delivery. Input-idle time is system-wide; it cannot prove the user is reading a particular thread.
+This checks the local macOS or Windows desktop app across all threads, without reading window titles or thread text. Linux, browser-only sessions, activity on another device and failed presence checks retain normal delivery. Input-idle time is system-wide; it cannot prove the user is reading a particular thread.
 
 ### Filters (optional)
 
@@ -233,7 +233,7 @@ Report issues in [SECURITY.md](SECURITY.md).
 - `scripts/check.sh`. Syntax, tests, manifest freshness, CRLF on the Windows wrappers, private-word scan. Never-ship words go one per line in `~/.config/t3-tots/private-words.txt` (do not commit it). No list fails the check. `T3TOTS_NO_PRIVATE_WORDS=1` skips it on purpose.
 - After changing a tool, add it to `TOOLS` in `scripts/make-manifest.py` and run that script. It rewrites `manifest.json` from `VERSION`.
 - `scripts/sync-skills --from <folder>` (or `T3TOTS_SKILLS_SRC`) copies live skills into `skills/`, scans for private details, and updates the manifest. It copies nothing if the scan fails.
-- Never decide an approval by reading its text. T3 often shows a description instead of the command. Approval decisions go through `approvalAuthority`.
+- Never decide an approval by reading its text. T3 often shows a description instead of the command. Approval decisions go through `approvalAllowed`.
 - Release only from a tag. Installers download by tag and check every hash.
 
 ## Thanks

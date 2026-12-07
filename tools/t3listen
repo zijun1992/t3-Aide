@@ -38,7 +38,7 @@ if (require.main === module && Number.isInteger(supervisorPid) && supervisorPid 
 function log(...a) {
   const line = `${new Date().toISOString()} ${a.join(" ")}`;
   if (!TOLOG) return console.log(line);
-  try { if (fs.existsSync(LOG) && fs.statSync(LOG).size > 1e6) fs.renameSync(LOG, LOG + ".1"); appendPrivate(LOG, line + "\n"); } catch {}
+  try { appendPrivate(LOG, line + "\n", { maxBytes: 1e6 }); } catch {}
 }
 if (require.main === module) {
   const fatal = (kind) => {
@@ -280,7 +280,7 @@ function contextOf(p, it) {
   return user ? "Task: " + trim(user, 394) : null;
 }
 function requestInfo(p, r) {
-  const it = (p.turnItems || []).find((i) => i.requestId === r.id && (i.type === "user_input_request" || i.type === "approval_request"));
+  const it = (p.turnItems || []).findLast((i) => i.requestId === r.id && (i.type === "user_input_request" || i.type === "approval_request"));
   const o = { requestId: r.id, kind: r.kind, createdAt: r.createdAt, answerable: (r.responseCapability || {}).type !== "not_resumable" };
   try { const c = contextOf(p, it); if (c) o.context = c; } catch {}
   if (r.kind === "user_input") o.questions = ((it && it.questions) || []).map((q) => ({ id: q.id, header: q.header, question: q.question,
@@ -324,10 +324,11 @@ function redact(s) { // never let the webhook URL, header values or embedded sec
 const MAC_PRESENCE = 'ObjC.import("AppKit"); ObjC.import("CoreGraphics"); JSON.stringify({t3: /^com\\.t3tools\\.t3code(?:\\.|$)/i.test(String($.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.js || "")), idleSeconds: $.CGEventSourceSecondsSinceLastEventType(1, 0xffffffff)})';
 const WIN_PRESENCE = [
   "$ErrorActionPreference='Stop'",
-  "Add-Type -Namespace T3Tots -Name Presence -MemberDefinition '[DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); [StructLayout(LayoutKind.Sequential)] public struct LastInput { public uint cb; public uint tick; } [DllImport(\"user32.dll\")] public static extern bool GetLastInputInfo(ref LastInput i); [DllImport(\"kernel32.dll\")] public static extern uint GetTickCount();'",
-  "$p=[uint32]0; [void][T3Tots.Presence]::GetWindowThreadProcessId([T3Tots.Presence]::GetForegroundWindow(),[ref]$p)",
-  "$i=New-Object T3Tots.Presence+LastInput; $i.cb=8; [void][T3Tots.Presence]::GetLastInputInfo([ref]$i)",
-  "'{\"app\":\"'+((Get-Process -Id $p).ProcessName -replace '[\\\\\"]','')+'\",\"idleSeconds\":'+([uint32]([T3Tots.Presence]::GetTickCount()-$i.tick)/1000)+'}'",
+  "Add-Type -Namespace T3Tots -Name Presence -MemberDefinition '[DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); [StructLayout(LayoutKind.Sequential)] public struct LastInput { public uint cb; public uint tick; } [DllImport(\"user32.dll\")] public static extern bool GetLastInputInfo(ref LastInput i); [DllImport(\"kernel32.dll\")] public static extern ulong GetTickCount64(); public static uint IdleMs(uint tick) { return unchecked((uint)GetTickCount64() - tick); }'",
+  "$p=[uint32]0; $h=[T3Tots.Presence]::GetForegroundWindow(); if ($h -ne [IntPtr]::Zero) { [void][T3Tots.Presence]::GetWindowThreadProcessId($h,[ref]$p) }",
+  "$i=New-Object T3Tots.Presence+LastInput; $i.cb=8; if (-not [T3Tots.Presence]::GetLastInputInfo([ref]$i)) { throw 'GetLastInputInfo failed' }",
+  "$app = if ($p -gt 0) { (Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName } else { '' }",
+  "'{\"app\":\"'+(($app -as [string]) -replace '[\\\\\"]','')+'\",\"idleSeconds\":'+([T3Tots.Presence]::IdleMs($i.tick)/1000)+'}'",
 ].join("; ");
 const WIN_T3_APP = /^T3 Code(?: \(|$)/i; // "T3 Code", "T3 Code (Nightly)"
 const PRESENCE_PROBES = {
@@ -340,13 +341,35 @@ function readPresence(platform = process.platform, exec = cp.execFileSync) {
     return probe.parse(JSON.parse(exec(probe.file, probe.args, { encoding: "utf8", timeout: probe.timeout, maxBuffer: 4096, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] })));
   } catch { return null; } // unknown presence must not lose an away notification
 }
+function readPresenceAsync(platform = process.platform, exec = cp.execFile) {
+  const probe = PRESENCE_PROBES[platform]; if (!probe) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      exec(probe.file, probe.args, { encoding: "utf8", timeout: probe.timeout, maxBuffer: 4096, windowsHide: true }, (err, stdout) => {
+        if (err) return resolve(null);
+        try { resolve(probe.parse(JSON.parse(stdout))); } catch { resolve(null); }
+      });
+    } catch { resolve(null); }
+  });
+}
 // A burst of events shares one probe: each one starts a process (about 1 s on Windows).
+// Works with both sync readers (unit tests) and async readers (live listener: coalesces concurrent probes without blocking the event loop).
 const PRESENCE_CACHE_MS = 10000;
 function cachedPresence(read = readPresence, clock = Date.now) {
-  let at = -Infinity, value = null;
-  return () => { const now = clock(); if (now - at >= PRESENCE_CACHE_MS) { value = read(); at = now; } return value; };
+  let at = -Infinity, value = null, inflight = null;
+  return () => {
+    const now = clock();
+    if (now - at < PRESENCE_CACHE_MS) return value;
+    if (inflight) return inflight;
+    const res = read();
+    if (res && typeof res.then === "function") {
+      inflight = Promise.resolve(res).then((v) => { value = v; at = clock(); return v; }, () => { value = null; at = clock(); return null; }).finally(() => { inflight = null; });
+      return inflight;
+    }
+    value = res; at = now; return value;
+  };
 }
-const livePresence = cachedPresence();
+const livePresence = cachedPresence(readPresenceAsync);
 const PRESENT_EVENTS = new Set(["request.opened", "thread.finished", "thread.failed", "thread.cancelled", "thread.failed.batch", "thread.missed.summary"]);
 // Reading T3 output often has no keyboard/mouse input for several minutes; 60s treated that as away.
 const PRESENT_IDLE_SECONDS = 900;
@@ -362,7 +385,7 @@ async function post(e, { presence = livePresence, send = fetch, config = C, stat
   // Check at the last boundary before EVERY attempt (live, catch-up and retries).
   // Never send a resolution for a question the phone was not told about.
   if ((e.event === "request.resolved" && unseen)
-      || (config.suppressWhileActive && PRESENT_EVENTS.has(e.event) && presentInT3(presence(), config.activeIdleSeconds))) return { ok: true, suppressed: true };
+      || (config.suppressWhileActive && PRESENT_EVENTS.has(e.event) && presentInT3(await presence(), config.activeIdleSeconds))) return { ok: true, suppressed: true };
 
   try {
     const r = await fetchWithTimeout(config.url, { method: "POST", headers: { "content-type": "application/json", "user-agent": "t3listen", ...config.headers }, body: JSON.stringify(e) }, send);
@@ -710,6 +733,28 @@ function saveState() {
 const known = new Map(); // threadId -> pendingRuntimeRequest.id last seen (null = none)
 const meta = { projects: new Map(), threads: new Map() };
 const wanted = (r) => r.status === "pending" && !SKIP_KINDS.has(r.kind) && (r.kind === "user_input" || C.approvals) && (r.responseCapability || {}).type !== "not_resumable";
+const reqTime = (r) => { const t = Date.parse(r && (r.resolvedAt || r.createdAt)); return Number.isFinite(t) ? t : -Infinity; };
+function dedupRequests(list) { // keep the newest record per request id so a stale duplicate never masks a newer state
+  const byId = new Map();
+  for (let i = 0; i < (list || []).length; i++) {
+    const r = list[i]; if (!r || !r.id) continue;
+    const prev = byId.get(r.id);
+    if (!prev || reqTime(r) >= reqTime(prev.r)) byId.set(r.id, { r, i });
+  }
+  return [...byId.values()].sort((a, b) => a.i - b.i).map((x) => x.r);
+}
+function openRequests(list, isWanted = wanted) { // deterministic oldest-to-newest order when several requests are open
+  return dedupRequests(list).filter(isWanted).map((r, i) => ({ r, i, at: Date.parse(r.createdAt) }))
+    .sort((a, b) => (Number.isFinite(a.at) && Number.isFinite(b.at) ? a.at - b.at : Number.isFinite(a.at) ? -1 : Number.isFinite(b.at) ? 1 : 0) || a.i - b.i)
+    .map((x) => x.r);
+}
+function pendingRequestId(t) { // T3 shell exposes pendingRuntimeRequest (or a list on newer builds): pick the newest pending id
+  if (t && Array.isArray(t.pendingRuntimeRequests) && t.pendingRuntimeRequests.length) {
+    const sorted = openRequests(t.pendingRuntimeRequests, (r) => r && r.id && (!r.status || r.status === "pending"));
+    if (sorted.length) return sorted.at(-1).id;
+  }
+  return t && t.pendingRuntimeRequest ? t.pendingRuntimeRequest.id : null;
+}
 
 // A request.resolved that could not be delivered stays in listen-state.json as `closing` and is resent at every restart or
 // reconnect. Without an age limit, a webhook that was down or rejecting for days gets the whole backlog in one burst the next
@@ -739,8 +784,8 @@ async function reconcile(ep, threadId, opts = {}) {
     await sleep(1500);
   }
   const base = { machine: C.machine, threadId, title: t.title || threadId, project: meta.projects.get(t.projectId) || null, projectId: t.projectId || null };
-  const all = p ? p.runtimeRequests || [] : [];
-  const open = all.filter(wanted);
+  const all = dedupRequests(p ? p.runtimeRequests || [] : []);
+  const open = openRequests(all, wanted);
   for (const r of open) {
     if (S.sent[r.id] && (S.sent[r.id].delivered !== false || !opts.startup)) continue;
     const ageMin = (Date.now() - Date.parse(r.createdAt)) / 60000;
@@ -828,13 +873,24 @@ function autoResumeWanted(t) {
 function wsRpc(ep, tag, payload) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`${ep.base.replace("http", "ws")}/ws?orchestrationProtocol=2`, { headers: ep.H });
-    const to = setTimeout(() => { try { ws.close(); } catch {} reject(new Error("rpc timeout")); }, 30000);
+    let settled = false;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true; clearTimeout(to);
+      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+      try { ws.close(); } catch {}
+      fn(val);
+    };
+    const to = setTimeout(() => done(reject, new Error("rpc timeout")), 30000);
     ws.onopen = () => ws.send(JSON.stringify({ _tag: "Request", id: "1", tag, payload, headers: [] }));
-    ws.onmessage = (ev) => { let ms = JSON.parse(ev.data); if (!Array.isArray(ms)) ms = [ms];
+    ws.onmessage = (ev) => {
+      let ms; try { ms = JSON.parse(ev.data); } catch { return done(reject, new Error("unreadable reply from T3")); }
+      if (!Array.isArray(ms)) ms = [ms];
       for (const m of ms) { if (m._tag === "Ping") ws.send(JSON.stringify({ _tag: "Pong" }));
-        if (m._tag === "Exit" && m.requestId === "1") { clearTimeout(to); ws.close(); m.exit._tag === "Success" ? resolve(m.exit.value) : reject(new Error(JSON.stringify(m.exit.cause || m.exit).slice(0, 300))); }
-        if (m._tag === "Defect") { clearTimeout(to); ws.close(); reject(new Error("defect")); } } };
-    ws.onerror = (e) => { clearTimeout(to); reject(new Error(`ws error ${e.message || ""}`)); };
+        if (m._tag === "Exit" && m.requestId === "1") return m.exit._tag === "Success" ? done(resolve, m.exit.value) : done(reject, new Error(JSON.stringify(m.exit.cause || m.exit).slice(0, 300)));
+        if (m._tag === "Defect") return done(reject, new Error("defect")); } };
+    ws.onerror = (e) => done(reject, new Error(`ws error ${e.message || ""}`));
+    ws.onclose = (ev) => done(reject, new Error(`ws closed before reply (code ${ev.code || 0})`));
   });
 }
 // usageLimitFields: webhook fields for a usage-limit stop. lastErrorClass / usageLimitResetAt
@@ -1073,8 +1129,8 @@ async function onItem(ep, v, full, ctx = {}) {
     for (const p of v.snapshot.projects || []) meta.projects.set(p.id, p.title);
     if (!full) return; // later snapshots are project-metadata refreshes with no threads
     const live = new Set();
-    for (const t of v.snapshot.threads || []) { live.add(t.id); meta.threads.set(t.id, { title: t.title, projectId: t.projectId }); known.set(t.id, t.pendingRuntimeRequest ? t.pendingRuntimeRequest.id : null); }
-    const check = new Set([...v.snapshot.threads.filter((t) => t.pendingRuntimeRequest).map((t) => t.id), ...Object.values(S.sent).map((s) => s.threadId)]);
+    for (const t of v.snapshot.threads || []) { live.add(t.id); meta.threads.set(t.id, { title: t.title, projectId: t.projectId }); known.set(t.id, pendingRequestId(t)); }
+    const check = new Set([...v.snapshot.threads.filter((t) => pendingRequestId(t)).map((t) => t.id), ...Object.values(S.sent).map((s) => s.threadId)]);
     for (const tid of check) await reconcile(ep, tid, { startup: true, ...(live.has(tid) ? (known.get(tid) ? { expect: known.get(tid) } : {}) : { gone: "archived-or-deleted" }) });
     for (const t of v.snapshot.threads || []) noteRun(t);
     const watching = () => log(`watching ${live.size} threads (${[...runSeen.values()].filter(isActive).length} running); ${Object.values(S.sent).filter((s) => !s.skipped).length} open question(s) sent, ${Object.values(S.sent).filter((s) => s.skipped).length} older one(s) skipped; run ends on`);
@@ -1087,10 +1143,10 @@ async function onItem(ep, v, full, ctx = {}) {
     const prevRun = noteRun(t);
     if (VERBOSE && prevRun && (prevRun.status !== t.status || prevRun.activeRunId !== (t.activeRunId || null))) log(`thread.updated "${clean(t.title)}" status ${prevRun.status} -> ${t.status}, run ${prevRun.activeRunId ? prevRun.activeRunId.slice(-12) : "-"} -> ${t.activeRunId ? t.activeRunId.slice(-12) : "-"}`);
     await checkFinish(ep, t, prevRun);
-    const now = t.pendingRuntimeRequest ? t.pendingRuntimeRequest.id : null, before = known.has(t.id) ? known.get(t.id) : null; known.set(t.id, now);
+    const now = pendingRequestId(t), before = known.has(t.id) ? known.get(t.id) : null; known.set(t.id, now);
     const tracked = Object.values(S.sent).filter((s) => s.threadId === t.id && !s.skipped).length;
     if (VERBOSE && (tracked || now !== before)) log(`thread.updated "${clean(t.title)}" pending ${before ? before.slice(-12) : "-"} -> ${now ? now.slice(-12) : "-"} (tracked ${tracked})`);
-    if (now !== before || tracked > 1 || (tracked === 1 && !now)) await reconcile(ep, t.id, { expect: now });
+    if (now || now !== before || tracked > 0) await reconcile(ep, t.id, { expect: now });
   } else if (v.kind === "thread.removed") { known.delete(v.threadId); runSeen.delete(v.threadId); if (Object.values(S.sent).some((s) => s.threadId === v.threadId)) await reconcile(ep, v.threadId, { gone: "deleted" }); }
 }
 
@@ -1161,11 +1217,87 @@ function pidIsListener(pid, platform = process.platform, exec = askOs, alive = p
   if (!r.ok) return alive(pid); // the OS couldn't be asked (no ps, PowerShell blocked): fall back to "is that pid alive", as before
   return /\bnode[\w.@-]*["']?\s.*t3listen["']?\s*(?:$|["']?(?:run\b|--))/i.test(r.out.trim()); // node running "t3listen", "t3listen run" or "t3listen --log": not an editor, and not a one-off command such as status
 }
+const NODE_VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file", "--env-file-if-exists", "--conditions", "-C", "--redirect-warnings", "--cpu-prof-dir", "--heap-prof-dir", "--diagnostic-dir", "--title"]);
+const NODE_INLINE_CODE_FLAGS = new Set(["-e", "--eval", "-p", "--print"]);
+function parseWinCommandLine(cmd) {
+  const s = String(cmd || ""), out = [];
+  let i = 0, n = s.length;
+  while (i < n) {
+    while (i < n && (s[i] === " " || s[i] === "\t")) i++;
+    if (i >= n) break;
+    let arg = "", inQuotes = false;
+    while (i < n) {
+      if (!inQuotes && (s[i] === " " || s[i] === "\t")) break;
+      if (s[i] === "\\") {
+        let bs = 0; while (i < n && s[i] === "\\") { bs++; i++; }
+        if (i < n && s[i] === '"') { arg += "\\".repeat(Math.floor(bs / 2)); if (bs % 2 === 1) { arg += '"'; i++; } else { inQuotes = !inQuotes; i++; } }
+        else arg += "\\".repeat(bs);
+      } else if (s[i] === '"') {
+        if (inQuotes && i + 1 < n && s[i + 1] === '"') { arg += '"'; i += 2; }
+        else { inQuotes = !inQuotes; i++; }
+      } else { arg += s[i++]; }
+    }
+    out.push(arg);
+  }
+  return out;
+}
+function normWinPath(p) {
+  const n = path.win32.normalize(String(p || "").replace(/\//g, "\\"));
+  return (n.length > 3 ? n.replace(/\\+$/, "") : n).toLowerCase();
+}
+function matchWinProcs(rows, selfPath = SELF, myPid = process.pid) {
+  const want = normWinPath(selfPath);
+  const hits = [];
+  for (const row of rows || []) {
+    const pid = Number(row && row.ProcessId);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === myPid) continue;
+    const argv = parseWinCommandLine(row && row.CommandLine);
+    if (argv.length < 2) continue;
+    const exe = path.win32.basename(argv[0]).toLowerCase();
+    if (!/^node(?:[\w.@-]*)?(?:\.exe)?$/.test(exe)) continue;
+    let idx = 1, inlineCode = false;
+    while (idx < argv.length && argv[idx].startsWith("-")) {
+      const f = argv[idx];
+      if (f === "--") { idx++; break; }
+      if (NODE_INLINE_CODE_FLAGS.has(f)) { inlineCode = true; break; }
+      idx += NODE_VALUE_FLAGS.has(f) ? 2 : 1;
+    }
+    if (inlineCode || idx >= argv.length) continue;
+    const script = argv[idx];
+    if (!path.win32.isAbsolute(script.replace(/\//g, "\\")) || normWinPath(script) !== want) continue;
+    const rest = argv.slice(idx + 1);
+    if (rest.length > 0 && rest[0] !== "run" && !rest[0].startsWith("--")) continue; // skip status, install, uninstall, bots, etc.
+    hits.push({ pid, supervisor: rest.includes("--supervise") });
+  }
+  hits.sort((a, b) => Number(b.supervisor) - Number(a.supervisor) || a.pid - b.pid);
+  return hits.map((x) => x.pid);
+}
+function matchWinLaunchers(rows, launcherPath = windowsLauncherPath(DIR), myPid = process.pid) {
+  const want = normWinPath(launcherPath);
+  const pids = [];
+  for (const row of rows || []) {
+    const pid = Number(row && row.ProcessId);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === myPid) continue;
+    const argv = parseWinCommandLine(row && row.CommandLine);
+    if (argv.length < 2) continue;
+    const exe = path.win32.basename(argv[0]).toLowerCase();
+    if (exe !== "wscript.exe" && exe !== "wscript" && exe !== "cscript.exe" && exe !== "cscript") continue;
+    const script = argv.slice(1).find((a) => a && !a.startsWith("/") && !a.startsWith("-"));
+    if (!script || !path.win32.isAbsolute(script.replace(/\//g, "\\")) || normWinPath(script) !== want) continue;
+    pids.push(pid);
+  }
+  return pids.sort((a, b) => a - b);
+}
+function queryWinProcs(imageName) {
+  const raw = ps(`ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process -Filter "Name='${imageName}'" | Select-Object ProcessId, CommandLine)`);
+  const parsed = JSON.parse(raw || "[]");
+  return Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
+}
 function winProcs() { // node processes running THIS t3listen (never touches other node processes)
-  try {
-    const runArg = `(?:^|\\s)"?run"?(?:\\s|$)`, supervisorArg = `(?:^|\\s)"?--supervise"?(?:\\s|$)`;
-    return ps(`Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like ${psq("*" + SELF + "*")} -and $_.CommandLine -match ${psq(runArg)} } | Sort-Object -Property @{Expression={ $_.CommandLine -match ${psq(supervisorArg)} };Descending=$true} | ForEach-Object { $_.ProcessId }`).split(/\s+/).filter(Boolean).map(Number);
-  } catch { return []; }
+  try { return matchWinProcs(queryWinProcs("node.exe"), SELF, process.pid); } catch { return []; }
+}
+function winLauncherProcs() { // wscript.exe hosts running THIS t3listen-hidden.vbs
+  try { return matchWinLaunchers(queryWinProcs("wscript.exe"), windowsLauncherPath(DIR), process.pid); } catch { return []; }
 }
 // systemd unit values: ExecStart and Environment are double-quoted with \\ and \" escaped; % is doubled (specifiers) everywhere and $ in
 // ExecStart (variable expansion). WorkingDirectory takes no quotes, so only % is escaped there. A newline can't be written safely: refuse.
@@ -1251,13 +1383,25 @@ function vbsString(s) {
   return parts.length ? parts.join(" & ") : '""';
 }
 const winQuoteArg = (a) => `"${String(a).replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
-function windowsLauncherScript(node, args) {
+function windowsLauncherScript(node, args, env = {}) {
   // Pure ASCII so wscript.exe parses it identically under any Windows ANSI codepage.
   // Contains no secrets; runs the Node supervisor with window style 0 and returns its exit code.
+  const envEntries = [];
+  for (const k of AUTOSTART_ENV) {
+    const v = env && env[k];
+    if (v === undefined || v === null || v === "") continue;
+    if (k === "T3_ALLOW_REMOTE" && v !== "1") continue;
+    const s = String(v);
+    if (/[\r\n\0]/.test(s)) die("INSTALL_FAILED", `a path or ${k} value contains a newline or null byte`);
+    envEntries.push([k, s]);
+  }
   const cmd = [node, ...args, "--supervise"].map(winQuoteArg).join(" ");
+  const envLines = envEntries.length
+    ? ['Set procEnv = sh.Environment("PROCESS")', ...envEntries.map(([k, v]) => `procEnv(${vbsString(k)}) = ${vbsString(v)}`)]
+    : [];
   return [
     "' T3 Tots hidden Windows launcher (generated by t3listen install; no secrets).",
-    "Dim pid, newest, wmi, proc, scriptName, hostName, sh, cmd, rc",
+    `Dim pid, newest, wmi, proc, scriptName, hostName, sh, cmd, rc${envLines.length ? ", procEnv" : ""}`,
     'pid = ""',
     'newest = ""',
     "scriptName = LCase(WScript.ScriptFullName)",
@@ -1279,12 +1423,36 @@ function windowsLauncherScript(node, args) {
     "Err.Clear",
     "On Error GoTo 0",
     'Set sh = CreateObject("WScript.Shell")',
+    ...envLines,
     `cmd = ${vbsString(cmd)}`,
     'If pid <> "" Then cmd = cmd & " ""--task-parent=" & pid & """"',
     "rc = sh.Run(cmd, 0, True)",
     "WScript.Quit rc",
     "",
   ].join("\r\n");
+}
+function windowsStopTaskScript(task) {
+  return `$ErrorActionPreference='Stop'; if (Get-ScheduledTask -TaskName ${psq(task)} -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName ${psq(task)} }`;
+}
+function stopWindowsListener({
+  task = TASK,
+  stopTask = () => tryRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", windowsStopTaskScript(task)]),
+  launchers = winLauncherProcs,
+  procs = winProcs,
+  kill = (pid) => { try { process.kill(pid); } catch {} },
+  alive = processAlive,
+  waitMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
+} = {}) {
+  // Stop the scheduled task BEFORE killing processes so Task Scheduler does not treat the kill as a crash and respawn it.
+  stopTask();
+  const killed = [];
+  for (const p of launchers()) { kill(p); killed.push(p); }
+  const nodePids = procs();
+  for (const p of nodePids) { kill(p); killed.push(p); }
+  if (killed.length) {
+    for (let i = 0; i < 40 && killed.some((p) => alive(p)); i++) waitMs(50);
+  }
+  return nodePids;
 }
 function windowsTaskScript(dir, task, systemRoot = process.env.SystemRoot || "C:\\Windows", launcher = windowsLauncherPath(dir)) {
   // Console hosts (powershell.exe, cmd.exe, node.exe) cause Windows Terminal to open a blank tab
@@ -1308,15 +1476,15 @@ function install() {
   if (process.platform === "darwin") {
     const env = Object.entries(autostartEnv()).map(([k, v]) => `<key>${k}</key><string>${xml(v)}</string>`).join("");
     const plist = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n<key>Label</key><string>${LABEL}</string>\n<key>ProgramArguments</key><array>${[node, ...args].map((a) => `<string>${xml(a)}</string>`).join("")}</array>\n<key>WorkingDirectory</key><string>${xml(DIR)}</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>ThrottleInterval</key><integer>30</integer>\n<key>ProcessType</key><string>Background</string>\n<key>StandardErrorPath</key><string>${xml(path.join(DIR, "listen.err.log"))}</string>\n${env ? `<key>EnvironmentVariables</key><dict>${env}</dict>\n` : ""}</dict></plist>\n`;
-    fs.mkdirSync(path.dirname(plistPath()), { recursive: true }); fs.writeFileSync(plistPath(), plist);
     const dom = `gui/${process.getuid()}`; tryRun("launchctl", ["bootout", `${dom}/${LABEL}`]);
+    fs.mkdirSync(path.dirname(plistPath()), { recursive: true }); fs.writeFileSync(plistPath(), plist);
     let r = tryRun("launchctl", ["bootstrap", dom, plistPath()]); if (!r.ok) { cp.spawnSync("sleep", ["1"], { windowsHide: true }); r = tryRun("launchctl", ["bootstrap", dom, plistPath()]); }
     if (!r.ok) die("INSTALL_FAILED", r.out.trim());
     installedLine(`installed: LaunchAgent ${plistPath()} (starts at login, restarts if it crashes; log ${LOG})`);
   } else if (process.platform === "win32") {
-    for (const p of winProcs()) try { process.kill(p); } catch {}
+    stopWindowsListener();
     const launcher = windowsLauncherPath(DIR);
-    fs.writeFileSync(launcher, windowsLauncherScript(node, args), "ascii");
+    fs.writeFileSync(launcher, windowsLauncherScript(node, args, autostartEnv()), "ascii");
     const r = tryRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
       windowsTaskScript(DIR, TASK, process.env.SystemRoot || "C:\\Windows", launcher)]);
     if (r.ok) {
@@ -1339,6 +1507,7 @@ function uninstall() {
   else if (process.platform === "win32") {
     const r = tryRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `if (Get-ScheduledTask -TaskName ${psq(TASK)} -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName ${psq(TASK)}; Unregister-ScheduledTask -TaskName ${psq(TASK)} -Confirm:$false; 'task' }`]);
     const lnk = fs.existsSync(startupLnk()); if (lnk) fs.unlinkSync(startupLnk());
+    for (const p of winLauncherProcs()) try { process.kill(p); } catch {}
     const procs = winProcs(); for (const p of procs) try { process.kill(p); } catch {}
     const vbs = fs.existsSync(windowsLauncherPath()); if (vbs) fs.unlinkSync(windowsLauncherPath());
     const removed = [r.out.includes("task") && `task "${TASK}"`, lnk && "startup shortcut", !r.out.includes("task") && !lnk && vbs && `launcher "${WINDOWS_LAUNCHER}"`].filter(Boolean);
@@ -1506,5 +1675,5 @@ t3listen subscribe|unsubscribe <bot|main> [--project p]... [--events a,b]   chan
 t3listen preview-finish --thread id|title   print the run-end event for a thread's latest ended run (sends nothing)
 t3listen install [--approvals] | uninstall | status   start at login (macOS LaunchAgent, Windows logon task, Linux systemd --user). T3_ALLOW_REMOTE=1 at install time is saved as --allow-remote`;
 const HANDLERS = { run: flag("--supervise") ? supervise : run, setup, test, bots: botsCmd, bot: botCmd, subscribe: () => subscribeCmd(false), unsubscribe: () => subscribeCmd(true), "preview-finish": previewFinish, install: async () => install(), uninstall: async () => uninstall(), status: async () => status() };
-if (require.main !== module) module.exports = { superviseLoop, RESTART_RESET_MS, watchConnection, nodeVersionError, listenCmd, NODE22_CMDS, windowsLauncherPath, windowsLauncherScript, windowsStartupScript, windowsTaskScript, watchdogTimeout, fetchWithTimeout, skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, staleClosing, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
+if (require.main !== module) module.exports = { superviseLoop, RESTART_RESET_MS, watchConnection, nodeVersionError, listenCmd, NODE22_CMDS, parseWinCommandLine, normWinPath, matchWinProcs, matchWinLaunchers, windowsStopTaskScript, stopWindowsListener, windowsLauncherPath, windowsLauncherScript, windowsStartupScript, windowsTaskScript, watchdogTimeout, fetchWithTimeout, skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, readPresenceAsync, WIN_PRESENCE, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, staleClosing, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, dedupRequests, openRequests, pendingRequestId, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
 else (async () => { if (NODE22_CMDS.has(cmd)) requireNode22(cmd); return (HANDLERS[cmd] || (async () => console.log(USAGE)))(); })().catch((e) => { console.error("error:", e.message); process.exit(1); });

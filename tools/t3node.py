@@ -3,7 +3,6 @@
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,13 +25,27 @@ def node_version(executable):
     return version.decode("ascii") if match and int(match[1]) >= 22 else None
 
 
-def node_on_path():
+def nodes_on_path(path_env=None):
     name = "node.exe" if os.name == "nt" else "node"
-    for directory in os.environ.get("PATH", "").split(os.pathsep):
-        candidate = pathlib.Path(directory.strip('"')) / name
-        if candidate.is_absolute() and shutil.which(str(candidate)):
-            return candidate
-    return None
+    raw = os.environ.get("PATH", "") if path_env is None else path_env
+    seen = set()
+    for entry in raw.split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned:
+            continue
+        candidate = pathlib.Path(cleaned) / name
+        if not candidate.is_absolute():
+            continue
+        key = os.path.normcase(os.path.normpath(str(candidate)))
+        if key in seen:
+            continue
+        seen.add(key)
+        if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
+            yield candidate
+
+
+def node_on_path(path_env=None):
+    return next(nodes_on_path(path_env), None)
 
 
 def saved_node(config):
@@ -64,8 +77,16 @@ def main(args):
     folder = pathlib.Path(__file__).resolve().parent
     config = folder / "node-path"
     explicit = configure and len(args) == 2
-    candidates = [pathlib.Path(args[1])] if explicit else [saved_node(config), node_on_path()]
-    for executable in candidates:
+    def candidate_nodes():
+        if explicit:
+            yield pathlib.Path(args[1])
+            return
+        saved = saved_node(config)
+        if saved is not None:
+            yield saved
+        yield from nodes_on_path()
+
+    for executable in candidate_nodes():
         version = node_version(executable)
         if version is None:
             continue

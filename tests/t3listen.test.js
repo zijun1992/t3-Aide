@@ -1417,9 +1417,14 @@ function mockNativePresence(f, value) {
   fs.writeFileSync(file, JSON.stringify(value));
   const preload = `\n(() => {
     Object.defineProperty(process, "platform", { value: "darwin" });
-    const cp = require("child_process"), exec = cp.execFileSync;
-    cp.execFileSync = (file, ...args) => file === "/usr/bin/osascript"
-      ? require("fs").readFileSync(require("path").join(__dirname, "presence-fixture.json"), "utf8") : exec(file, ...args);
+    const cp = require("child_process"), execSync = cp.execFileSync, execAsync = cp.execFile;
+    const readFixture = () => require("fs").readFileSync(require("path").join(__dirname, "presence-fixture.json"), "utf8");
+    cp.execFileSync = (file, ...args) => file === "/usr/bin/osascript" ? readFixture() : execSync(file, ...args);
+    cp.execFile = (file, args, opts, cb) => {
+      if (file !== "/usr/bin/osascript") return execAsync(file, args, opts, cb);
+      const done = typeof opts === "function" ? opts : cb;
+      setImmediate(() => done(null, readFixture(), ""));
+    };
   })();\n`;
   fs.writeFileSync(script, fs.readFileSync(script, "utf8").replace(/^(#![^\n]*\n)/, "$1" + preload));
   return (next) => fs.writeFileSync(file, JSON.stringify(next));
@@ -1986,5 +1991,122 @@ test("restarts, live: more than 3 starts in an hour post listener.unhealthy once
     assert.match(sent[0].text, /^T3 Tots listener unhealthy on m: it started 4 times in the last hour/);
     const r = await f.cli(["status"]);
     assert.match(r.stdout, /\nlast alive: .+ \(under a minute ago; the last message from T3\)\nstarts in the last hour: 5\n/);
+  } finally { await f.close(); }
+});
+
+test("Windows process matching: parses command lines precisely, matches only THIS t3listen listener/supervisor, supervisor first", () => {
+  const self = "C:\\Users\\you\\[work]\\t3-tots\\t3listen";
+  assert.deepEqual(l.parseWinCommandLine(`"C:\\Program Files\\nodejs\\node.exe" "${self}" "run" "--log" "--supervise"`),
+    ["C:\\Program Files\\nodejs\\node.exe", self, "run", "--log", "--supervise"]);
+  const rows = [
+    { ProcessId: 10, CommandLine: `"C:\\Program Files\\nodejs\\node.exe" "${self}" "run" "--log" "--supervised-worker=20"` },
+    { ProcessId: 20, CommandLine: `"C:\\Program Files\\nodejs\\node.exe" "${self}" "run" "--log" "--supervise"` },
+    { ProcessId: 30, CommandLine: `"C:\\Program Files\\nodejs\\node.exe" "C:/Users/you/[work]/t3-tots/t3listen" "--log"` },
+    { ProcessId: 40, CommandLine: `"C:\\Program Files\\nodejs\\node.exe" "${self}"` },
+    { ProcessId: 50, CommandLine: `"C:\\Program Files\\nodejs\\node.exe" "${self}" "status"` },
+    { ProcessId: 51, CommandLine: `"C:\\Program Files\\nodejs\\node.exe" "${self}" "install"` },
+    { ProcessId: 52, CommandLine: `"C:\\Program Files\\nodejs\\node.exe" "${self}-backup" "run"` },
+    { ProcessId: 53, CommandLine: `"C:\\Program Files\\nodejs\\node.exe" "C:\\other\\app.js" "--ref" "${self}" "run"` },
+    { ProcessId: 54, CommandLine: `"C:\\Program Files\\nodejs\\node.exe" -e "console.log('${self} run')"` },
+    { ProcessId: 55, CommandLine: `"C:\\Program Files\\nodejs\\node.exe" "t3listen" "run"` },
+    { ProcessId: 99, CommandLine: `"C:\\Program Files\\nodejs\\node.exe" "${self}" "run"` },
+  ];
+  assert.deepEqual(l.matchWinProcs(rows, self, 99), [20, 10, 30, 40], "supervisor first, excludes self/non-listener/other-script/prefix-match");
+  const launcher = "C:\\Users\\you\\[work]\\t3-tots\\t3listen-hidden.vbs";
+  assert.deepEqual(l.matchWinLaunchers([
+    { ProcessId: 7, CommandLine: `"C:\\Windows\\System32\\wscript.exe" //B //nologo "${launcher}"` },
+    { ProcessId: 8, CommandLine: `"C:\\Windows\\System32\\wscript.exe" //B //nologo "C:\\other\\t3listen-hidden.vbs"` },
+  ], launcher, 99), [7]);
+});
+
+test("Windows installer stops Scheduled Task BEFORE killing launchers/processes and BEFORE writing launcher file", () => {
+  const events = [];
+  let aliveSet = new Set([100, 200, 300]);
+  const stopped = l.stopWindowsListener({
+    task: "T3 Tots listener",
+    stopTask: () => events.push("stop-task"),
+    launchers: () => { events.push("list-launchers"); return [100]; },
+    procs: () => { events.push("list-procs"); return [200, 300]; },
+    kill: (pid) => { events.push(`kill-${pid}`); aliveSet.delete(pid); },
+    alive: (pid) => aliveSet.has(pid),
+    waitMs: () => events.push("wait"),
+  });
+  assert.deepEqual(stopped, [200, 300]);
+  assert.deepEqual(events, ["stop-task", "list-launchers", "kill-100", "list-procs", "kill-200", "kill-300"]);
+  assert.match(l.windowsStopTaskScript("T3 Tots listener"), /Stop-ScheduledTask -TaskName 'T3 Tots listener'/);
+  const src = require("fs").readFileSync(path.join(__dirname, "..", "tools", "t3listen"), "utf8");
+  const winBlock = src.slice(src.indexOf('} else if (process.platform === "win32") {'), src.indexOf("} else {\n    const unit = systemdUnit"));
+  assert.ok(winBlock.includes("stopWindowsListener()"), "install calls stopWindowsListener");
+  assert.ok(winBlock.indexOf("stopWindowsListener()") < winBlock.indexOf("fs.writeFileSync(launcher"), "stops old listener before replacing launcher file");
+});
+
+test("Windows hidden launcher forwards T3_HOME and T3CODE_HOME in pure ASCII", () => {
+  const vbs = l.windowsLauncherScript("C:\\node.exe", ["D:\\t3-tots\\t3listen", "run", "--log"], { T3_HOME: "D:\\my t3\\\u4e2d\u6587", T3CODE_HOME: "D:\\alt", T3_ALLOW_REMOTE: "0" });
+  assert.ok(/^[\x00-\x7f]*$/.test(vbs), "VBS with Unicode T3_HOME stays pure ASCII");
+  assert.match(vbs, /Set procEnv = sh\.Environment\("PROCESS"\)/);
+  assert.match(vbs, /procEnv\("T3_HOME"\) = "D:\\my t3\\" & ChrW\(20013\) & ChrW\(25991\)/);
+  assert.match(vbs, /procEnv\("T3CODE_HOME"\) = "D:\\alt"/);
+  assert.doesNotMatch(vbs, /T3_ALLOW_REMOTE/, "T3_ALLOW_REMOTE!=1 is not forwarded");
+  if (process.platform === "win32") {
+    const fs = require("node:fs"), os = require("node:os"), { spawnSync } = require("node:child_process");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen-vbs-env-"));
+    try {
+      const vbsPath = l.windowsLauncherPath(tmpDir), outPath = path.join(tmpDir, "env.json");
+      const probe = 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ T3_HOME: process.env.T3_HOME, T3CODE_HOME: process.env.T3CODE_HOME })); process.exit(0)';
+      const customHome = "D:\\custom t3\\\u4e2d\u6587";
+      fs.writeFileSync(vbsPath, l.windowsLauncherScript(process.execPath, ["-e", probe, outPath, "--"], { T3_HOME: customHome, T3CODE_HOME: "D:\\code home" }), "ascii");
+      const wscript = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "wscript.exe");
+      const r = spawnSync(wscript, ["//B", "//nologo", vbsPath], { encoding: "utf8", timeout: 15000, env: { ...process.env, T3_HOME: "", T3CODE_HOME: "" } });
+      assert.equal(r.status, 0, r.error?.message || r.stderr);
+      assert.deepEqual(JSON.parse(fs.readFileSync(outPath, "utf8")), { T3_HOME: customHome, T3CODE_HOME: "D:\\code home" });
+    } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
+  }
+});
+
+test("presence: uses GetTickCount64 (no 32-bit overflow) and probes asynchronously without blocking or duplicating concurrent probes", async () => {
+  assert.match(l.WIN_PRESENCE, /GetTickCount64/, "uses 64-bit tick count");
+  assert.match(l.WIN_PRESENCE, /unchecked\(\(uint\)GetTickCount64\(\) - tick\)/, "handles 32-bit LastInput wraparound safely");
+  assert.doesNotMatch(l.WIN_PRESENCE, /\bGetTickCount\(\)/, "must not call 32-bit GetTickCount()");
+
+  const darwin = await l.readPresenceAsync("darwin", (file, args, opts, cb) => setImmediate(() => cb(null, '{"t3":true,"idleSeconds":4}')));
+  assert.deepEqual(darwin, { t3: true, idleSeconds: 4 });
+  const win = await l.readPresenceAsync("win32", (file, args, opts, cb) => setImmediate(() => cb(null, '{"app":"T3 Code (Nightly)","idleSeconds":12.5}')));
+  assert.deepEqual(win, { t3: true, idleSeconds: 12.5 });
+  assert.equal(await l.readPresenceAsync("linux"), null);
+  assert.equal(await l.readPresenceAsync("darwin", (file, args, opts, cb) => setImmediate(() => cb(new Error("timeout")))), null);
+
+  let now = 1000, calls = 0, release;
+  const cached = l.cachedPresence(() => { calls++; return new Promise((r) => { release = () => r({ t3: true, idleSeconds: calls }); }); }, () => now);
+  const p1 = cached(), p2 = cached();
+  assert.equal(calls, 1, "concurrent callers share one in-flight async probe");
+  release();
+  assert.deepEqual(await Promise.all([p1, p2]), [{ t3: true, idleSeconds: 1 }, { t3: true, idleSeconds: 1 }]);
+  now += l.PRESENCE_CACHE_MS - 1;
+  assert.deepEqual(await cached(), { t3: true, idleSeconds: 1 });
+  assert.equal(calls, 1);
+});
+
+test("request.opened: deduplicates/orders multiple open requests and picks up a second open request when pendingRuntimeRequest stays on the first", async () => {
+  const r1 = { id: "req-1", kind: "user_input", status: "pending", createdAt: "2026-01-01T10:00:00Z", responseCapability: { type: "resumable" } };
+  const r2 = { id: "req-2", kind: "user_input", status: "pending", createdAt: "2026-01-01T10:05:00Z", responseCapability: { type: "resumable" } };
+  const r1Resolved = { ...r1, status: "resolved", resolvedAt: "2026-01-01T10:06:00Z" };
+  assert.deepEqual(l.openRequests([r2, r1], (r) => r.status === "pending").map((r) => r.id), ["req-1", "req-2"], "chronological order");
+  assert.deepEqual(l.openRequests([r1, r1Resolved, r2], (r) => r.status === "pending").map((r) => r.id), ["req-2"], "newer resolved entry supersedes stale duplicate");
+  assert.equal(l.pendingRequestId({ pendingRuntimeRequests: [r1, r2] }), "req-2", "picks newest from pendingRuntimeRequests array");
+
+  const f = await fakeT3.startFake();
+  try {
+    const q1 = { id: "q1", kind: "user_input", status: "pending", createdAt: "2026-12-07T00:00:00Z", responseCapability: { type: "resumable" } };
+    const q2 = { id: "q2", kind: "user_input", status: "pending", createdAt: "2026-12-07T00:01:00Z", responseCapability: { type: "resumable" } };
+    const i1 = { type: "user_input_request", requestId: "q1", questions: [{ id: "a", header: "First", question: "First?", options: [{ label: "Yes" }] }] };
+    const i2 = { type: "user_input_request", requestId: "q2", questions: [{ id: "b", header: "Second", question: "Second?", options: [{ label: "Yes" }] }] };
+    f.setThread(askT(true), { runs: [{ id: "Q1", status: "running", startedAt: isoNow() }], runtimeRequests: [q1], turnItems: [i1] });
+    f.start();
+    await f.waitFor(() => f.posts.length === 1, 8000, "first question");
+    assert.equal(f.posts[0].requestId, "q1");
+    // A second request opens while T3's shell pendingRuntimeRequest still names q1
+    f.update({ ...askT(true), updatedAt: isoNow() }, { runs: [{ id: "Q1", status: "running", startedAt: isoNow() }], runtimeRequests: [q2, q1], turnItems: [i1, i2] });
+    await f.waitFor(() => f.posts.length === 2, 8000, "second question");
+    assert.deepEqual(f.posts.map((e) => e.requestId), ["q1", "q2"]);
   } finally { await f.close(); }
 });

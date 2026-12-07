@@ -10,7 +10,7 @@ const { clean, cleanEvent, redact } = (() => { try { return require("./redact");
   if (e.code !== "MODULE_NOT_FOUND") throw e;
   console.error("TOOLS_INCOMPLETE: redact.js must be next to t3ctl. Reinstall the tools (t3-install-tools)."); process.exit(1);
 } })();
-const { writePrivate, copyPrivate } = (() => { try { return require("./private-file"); } catch (e) {
+const { writePrivate, copyPrivate, withFileLock } = (() => { try { return require("./private-file"); } catch (e) {
   if (e.code !== "MODULE_NOT_FOUND") throw e;
   console.error("TOOLS_INCOMPLETE: private-file.js must be next to t3ctl. Reinstall the tools (t3-install-tools)."); process.exit(1);
 } })();
@@ -64,7 +64,24 @@ function init() {
   if (!token) die("NO_TOKEN", "no `token` file next to t3ctl yet. Ask T3 Tots to issue one (setup step), then retry.");
   H = { Authorization: "Bearer " + token, "x-t3-orchestration-protocol": "2" };
 }
-const netErr = (e) => new Error(`T3_NOT_REACHABLE: can't reach T3 at ${BASE} (${(e.cause && e.cause.code) || e.message}). Is T3 Code open?`);
+function toolVersion(dir = __dirname) {
+  for (const p of [path.join(dir, "VERSION"), path.join(dir, "..", "VERSION")]) {
+    try { const v = fs.readFileSync(p, "utf8").trim(); if (v) return v; } catch {}
+  }
+  for (const p of [path.join(dir, "manifest.json"), path.join(dir, "..", "manifest.json")]) {
+    try { const v = String(JSON.parse(fs.readFileSync(p, "utf8")).version || "").trim(); if (v) return v; } catch {}
+  }
+  return "unknown";
+}
+function fetchTimeoutMs(defaultMs = 30000, env = process.env) {
+  const ms = Number(env.T3_FETCH_TIMEOUT_MS);
+  return Number.isInteger(ms) && ms > 0 && ms <= 2147483647 ? ms : defaultMs;
+}
+function rpcTimeoutMs(defaultMs = 60000, env = process.env) {
+  const ms = Number(env.T3_RPC_TIMEOUT_MS);
+  return Number.isInteger(ms) && ms > 0 && ms <= 2147483647 ? ms : defaultMs;
+}
+const netErr = (e) => new Error(`T3_NOT_REACHABLE: can't reach T3 at ${BASE} (${(e.cause && e.cause.code) || (e.name === "TimeoutError" || e.name === "AbortError" ? e.name : e.message)}). Is T3 Code open?`);
 const uuid = () => crypto.randomUUID();
 
 // One item named by its full id, or by a part of it that fits exactly one. A part that fits several is AMBIGUOUS: acting on the
@@ -86,26 +103,39 @@ const VALUE_FLAGS = new Set(["thread", "project", "prompt", "prompt-file", "mode
 function missingValue(o, cmd) { // --cancel takes a run id only for queue; elsewhere it is a switch
   return Object.keys(o).find((k) => o[k] === true && (VALUE_FLAGS.has(k) || (k === "cancel" && cmd === "queue"))); }
 async function get(p) {
-  let r; try { r = await fetch(BASE + p, { headers: H }); } catch (e) { throw netErr(e); }
+  let r; try { r = await fetch(BASE + p, { headers: H, signal: AbortSignal.timeout(fetchTimeoutMs()) }); } catch (e) { throw netErr(e); }
   if (r.status === 401 || r.status === 403) throw new Error(`TOKEN_REJECTED (HTTP ${r.status}): the T3 Tots token expired or was revoked. Reissue it (see Token in t3-tots-rules).`);
-  if (!r.ok) throw new Error(`${p} -> HTTP ${r.status} ${redact(await r.text()).slice(0, 300)}`); return r.json();
+  if (!r.ok) {
+    let body = ""; try { body = await r.text(); } catch (e) { if (e.name === "TimeoutError" || e.name === "AbortError") throw netErr(e); }
+    throw new Error(`${p} -> HTTP ${r.status} ${redact(body).slice(0, 300)}`);
+  }
+  try { return await r.json(); } catch (e) { if (e.name === "TimeoutError" || e.name === "AbortError") throw netErr(e); throw e; }
 }
 const shell = () => get("/api/orchestration/shell");
 
 function rpc(tag, payload) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`${BASE.replace("http", "ws")}/ws?orchestrationProtocol=2`, { headers: H });
-    const t = setTimeout(() => { ws.close(); reject(new Error("rpc timeout")); }, 60000);
+    let settled = false;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true; clearTimeout(t);
+      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+      try { ws.close(); } catch {}
+      fn(val);
+    };
+    const t = setTimeout(() => done(reject, new Error("rpc timeout")), rpcTimeoutMs());
     ws.onopen = () => { if (WRITE_TAGS.has(tag)) WROTE = true; ws.send(JSON.stringify({ _tag: "Request", id: "1", tag, payload, headers: [] })); };
     ws.onmessage = (ev) => {
-      let msgs; try { msgs = JSON.parse(ev.data); } catch { clearTimeout(t); ws.close(); return reject(new Error("unreadable reply from T3")); } if (!Array.isArray(msgs)) msgs = [msgs];
+      let msgs; try { msgs = JSON.parse(ev.data); } catch { return done(reject, new Error("unreadable reply from T3")); } if (!Array.isArray(msgs)) msgs = [msgs];
       for (const m of msgs) {
         if (m._tag === "Ping") ws.send(JSON.stringify({ _tag: "Pong" }));
-        if (m._tag === "Exit" && m.requestId === "1") { clearTimeout(t); ws.close(); m.exit._tag === "Success" ? resolve(m.exit.value) : reject(new Error(redact(JSON.stringify(m.exit.cause || m.exit)).slice(0, 1500))); }
-        if (m._tag === "Defect") { clearTimeout(t); ws.close(); reject(new Error("defect " + redact(JSON.stringify(m)).slice(0, 800))); }
+        if (m._tag === "Exit" && m.requestId === "1") return m.exit._tag === "Success" ? done(resolve, m.exit.value) : done(reject, new Error(redact(JSON.stringify(m.exit.cause || m.exit)).slice(0, 1500)));
+        if (m._tag === "Defect") return done(reject, new Error("defect " + redact(JSON.stringify(m)).slice(0, 800)));
       }
     };
-    ws.onerror = (e) => { clearTimeout(t); reject(new Error(`ws error ${e.message || ""} (T3 not reachable at ${BASE}, or the token was rejected)`)); };
+    ws.onerror = (e) => done(reject, new Error(`ws error ${e.message || ""} (T3 not reachable at ${BASE}, or the token was rejected)`));
+    ws.onclose = (ev) => done(reject, new Error(`ws closed before reply (code ${ev.code || 0}${ev.reason ? `: ${redact(ev.reason).slice(0, 120)}` : ""})`));
   });
 }
 
@@ -166,8 +196,15 @@ function workspaceOf(o) {
 function rpcFirst(tag, payload) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`${BASE.replace("http", "ws")}/ws?orchestrationProtocol=2`, { headers: H });
-    const t = setTimeout(() => { ws.close(); reject(new Error("rpc timeout")); }, 60000);
-    const done = (f, v) => { clearTimeout(t); try { ws.close(); } catch {} f(v); };
+    let settled = false;
+    const done = (f, v) => {
+      if (settled) return;
+      settled = true; clearTimeout(t);
+      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+      try { ws.close(); } catch {}
+      f(v);
+    };
+    const t = setTimeout(() => done(reject, new Error("rpc timeout")), rpcTimeoutMs());
     ws.onopen = () => ws.send(JSON.stringify({ _tag: "Request", id: "1", tag, payload, headers: [] }));
     ws.onmessage = (ev) => {
       let msgs; try { msgs = JSON.parse(ev.data); } catch { return done(reject, new Error("unreadable reply from T3")); } if (!Array.isArray(msgs)) msgs = [msgs];
@@ -178,7 +215,8 @@ function rpcFirst(tag, payload) {
         if (m._tag === "Defect") return done(reject, new Error("defect " + redact(JSON.stringify(m)).slice(0, 800)));
       }
     };
-    ws.onerror = (e) => { clearTimeout(t); reject(new Error(`ws error ${e.message || ""} (T3 not reachable at ${BASE}, or the token was rejected)`)); };
+    ws.onerror = (e) => done(reject, new Error(`ws error ${e.message || ""} (T3 not reachable at ${BASE}, or the token was rejected)`));
+    ws.onclose = (ev) => done(reject, new Error(`ws closed before reply (code ${ev.code || 0}${ev.reason ? `: ${redact(ev.reason).slice(0, 120)}` : ""})`));
   });
 }
 // listTasks: T3 Code replaced scheduledTasks.list with the scheduledTasks.subscribe stream; older builds still have list.
@@ -195,8 +233,11 @@ async function uploadImages(list) {
     if (!mimeType) throw new Error(`unsupported image type: ${fp} (png/jpg/gif/webp)`);
     const name = path.basename(fp);
     const u = await rpc("attachments.createUploadUrl", { type: "image", name, mimeType, sizeBytes: buf.length });
-    const r = await fetch(BASE + u.relativeUrl, { method: "POST", headers: { ...H, "content-type": mimeType }, body: buf });
-    if (r.status !== 204 && !r.ok) throw new Error(`upload failed ${r.status} ${redact(await r.text())}`);
+    let r; try { r = await fetch(BASE + u.relativeUrl, { method: "POST", headers: { ...H, "content-type": mimeType }, body: buf, signal: AbortSignal.timeout(fetchTimeoutMs(60000)) }); } catch (e) { throw netErr(e); }
+    if (r.status !== 204 && !r.ok) {
+      let body = ""; try { body = await r.text(); } catch (e) { if (e.name === "TimeoutError" || e.name === "AbortError") throw netErr(e); }
+      throw new Error(`upload failed ${r.status} ${redact(body)}`);
+    }
     out.push({ type: "image", id: u.attachmentId, name, mimeType, sizeBytes: buf.length });
   }
   return out;
@@ -276,7 +317,7 @@ async function printLast(id, n) { const snap = await thread(id); for (const m of
 // --- runtime requests (questions / approvals) ---
 const SKIP_KINDS = new Set(["dynamic_tool_call", "auth_refresh"]);
 function requestInfo(p, r) {
-  const it = (p.turnItems || []).find((i) => i.requestId === r.id && (i.type === "user_input_request" || i.type === "approval_request"));
+  const it = (p.turnItems || []).findLast((i) => i.requestId === r.id && (i.type === "user_input_request" || i.type === "approval_request"));
   const o = { requestId: r.id, kind: r.kind, status: r.status, createdAt: r.createdAt, answerable: r.status === "pending" && (r.responseCapability || {}).type !== "not_resumable" };
   if (r.kind === "user_input") {
     o.responseMode = (it && it.responseMode) || ((r.responseCapability || {}).type === "message" ? "message" : "live");
@@ -469,24 +510,12 @@ const isMainThread = (t, started = {}) => !/^(mcp|provider)$/.test(t.creationSou
 const STARTED = path.join(__dirname, "started-here.json");
 const startedIds = () => { try { const m = JSON.parse(fs.readFileSync(STARTED, "utf8")); return m && typeof m === "object" && !Array.isArray(m) ? m : {}; } catch { return {}; } };
 const STARTED_KEPT = 5000;
-function withFileLock(file, change) {
-  const lock = `${file}.lock`, giveUpAt = Date.now() + 5000;
-  for (;;) {
-    try { fs.closeSync(fs.openSync(lock, "wx")); break; } catch (e) {
-      if (e.code !== "EEXIST") throw e;
-      try { if (Date.now() - fs.statSync(lock).mtimeMs > 15000) fs.rmSync(lock, { force: true }); } catch {}
-      if (Date.now() > giveUpAt) throw new Error(`another t3ctl is writing ${path.basename(file)}; try again`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-    }
-  }
-  try { return change(); } finally { fs.rmSync(lock, { force: true }); }
-}
 function addStarted(threadId) {
   withFileLock(STARTED, () => {
     const m = startedIds(); m[threadId] = new Date().toISOString();
     const newest = Object.entries(m).filter(([, at]) => Number.isFinite(Date.parse(at))).sort((a, b) => Date.parse(b[1]) - Date.parse(a[1])).slice(0, STARTED_KEPT);
     writePrivate(STARTED, JSON.stringify(Object.fromEntries(newest)));
-  });
+  }, { busyMessage: `another t3ctl is writing ${path.basename(STARTED)}; try again` });
 }
 // record: notes on this computer a thread T3 Tots started through T3's MCP, so reports and auto-resume treat it like one
 // started with `t3ctl new`. Needs no T3 and no token.
@@ -631,6 +660,7 @@ const main = async () => {
   // A word that belongs to no flag means quoting was lost on the way ("--prompt Fix the bug" would send just "Fix"). Nothing is sent.
   const extra = cmd === "skills" ? o.stray.slice(1) : o.stray;
   if (extra.length && CMDS.concat("skills").includes(cmd)) die("USAGE", `unexpected "${String(extra[0]).slice(0, 40)}": a value with spaces must be quoted as one argument, or use --prompt-file. Nothing was sent.`);
+  if (cmd === "--version") { if (process.argv.length > 3) die("USAGE", "t3ctl --version takes no arguments"); console.log(toolVersion()); return; }
   if (cmd === "skills") return skillsCmd(process.argv[3] && !process.argv[3].startsWith("--") ? process.argv[3] : "list", args(process.argv.slice(3)));
   if (cmd === "record") return recordCmd(o);
   if (CMDS.includes(cmd)) init();
@@ -686,7 +716,17 @@ const main = async () => {
     if (want && t.activeRunId) throw new Error(`THREAD_RUNNING: "${clean(t.title)}" is still running. Stop it first (t3ctl stop --thread ${t.id}), then archive it.`);
     if (!!t.archivedAt === want) { console.log(`"${clean(t.title)}" is already ${want ? "archived" : "not archived"}`); return; }
     await dispatch(want ? "thread.archive" : "thread.unarchive", t.id); console.log(`${want ? "archived" : "unarchived"} "${clean(t.title)}"`); }
-  else if (cmd === "settle" || cmd === "unsettle") { const t = await findThread(o.thread); await dispatch(cmd === "settle" ? "thread.settle" : "thread.unsettle", t.id, cmd === "unsettle" ? { reason: "user" } : {}); const n = (await shell()).threads.find((x) => x.id === t.id); console.log(`${cmd}d "${clean(t.title)}"  settledAt=${n.settledAt}  settledOverride=${n.settledOverride}`); }
+  else if (cmd === "settle" || cmd === "unsettle") {
+    const t = await findThread(o.thread);
+    if (t.archivedAt) {
+      if (cmd === "settle") { console.log(`"${clean(t.title)}" is archived (skipped settle)`); return; }
+      throw new Error(`THREAD_ARCHIVED: "${clean(t.title)}" is archived; unarchive it first (t3ctl unarchive --thread ${t.id})`);
+    }
+    await dispatch(cmd === "settle" ? "thread.settle" : "thread.unsettle", t.id, cmd === "unsettle" ? { reason: "user" } : {});
+    const sh = await shell();
+    const n = [...(sh.threads || []), ...(sh.archivedThreads || [])].find((x) => x.id === t.id);
+    console.log(`${cmd}d "${clean(t.title)}"${n ? `  settledAt=${n.settledAt}  settledOverride=${n.settledOverride}` : "  (archived)"}`);
+  }
   else if (cmd === "rename") { const t = await findThread(o.thread); if (!o.title) throw new Error("--title required"); await dispatch("thread.metadata.update", t.id, { title: String(o.title) }); console.log(`renamed "${clean(t.title)}" -> "${clean(o.title)}"`); }
   else if (cmd === "interrupt") { const t = await findThread(o.thread); if (!t.activeRunId) { console.log("not running"); return; } await dispatch("run.interrupt", t.id, { runId: t.activeRunId, reason: "t3ctl", holdQueue: !!o.hold }); console.log(`interrupted run in "${clean(t.title)}"`); }
   else if (cmd === "pending") { const t = await findThread(o.thread); const pend = pendingOf((await thread(t.id)).projection);
@@ -800,7 +840,7 @@ const main = async () => {
     writePrivate(sf, JSON.stringify(st, null, 1));
     if (o.json) { if (out.length) console.log(JSON.stringify(cleanEvent({ changes: out, threads: snaps.map(({ reply, ...x }) => x) }))); return; }
     for (const e of out) console.log(`${e.kind}  "${clean(e.title)}"  ${clean(e.text)}`); }
-  else console.log("t3ctl record --started threadId   (after starting a thread through T3's MCP)\nt3ctl projects | models | threads [--project p] [--main] [--limit n] | new --project p --prompt t [--title x] [--model m --effort e] [--runtime approval-required/auto-accept-edits/auto/full-access] [--mode plan] [--worktree base-branch] [--wait [--timeout seconds]] | send --thread id|title --prompt t [--wait [--timeout seconds]] [--queue] | queue --thread t [--steer runId|all | --cancel runId|all] | read --thread id|title [--last N] | settle|unsettle --thread t | archive|unarchive --thread t | rename --thread t --title x | interrupt --thread t [--hold] | status --thread t [--json] | pending --thread t [--json] | answer --thread t [--request id] (--pick label | --answer-file path | --answers-file path | --text txt | --answers json | --decision accept|decline|... [--user-approved] [--redirect]) | diff --thread t | files --thread t [--last-turn] [--copy no] [--include path,path] | limits [--json] | snooze --thread t --until +2h|HH:MM|ISO | unsnooze --thread t | queue --thread t (--resume | --edit runId --text x | --move runId [--before runId|end | --first]) | model --thread t [--model m] [--effort e] [--provider p] | search --query q [--limit n] | tasks [--upsert ... [--prompt-file f] | --enable id | --disable id | --run id | --delete id --yes] | prs --project p [--state open] | pr --thread t [--number n] [--all] | pr --project p --repo o/r --number n | fork --thread t [--run runId] [--title x] | stop --thread t | subtasks --thread t [--all] | subagent-stop --thread t --subagent id | resume-at-reset --thread t [--cancel] | snooze-until-reset --thread t [--cancel] | watch --thread a[,b] [--state file] [--stall-min 20] [--json] | new/send ... --attach img1.png,img2.jpg | new/send ... --prompt-file p.md | send ... --no-verify | skills [list] [--from dir] [--to dir] | skills install --to dir [--from dir] [--only a,b] [--dry-run] [--force]");
+  else console.log("t3ctl --version | record --started threadId   (after starting a thread through T3's MCP)\nt3ctl projects | models | threads [--project p] [--main] [--limit n] | new --project p --prompt t [--title x] [--model m --effort e] [--runtime approval-required/auto-accept-edits/auto/full-access] [--mode plan] [--worktree base-branch] [--wait [--timeout seconds]] | send --thread id|title --prompt t [--wait [--timeout seconds]] [--queue] | queue --thread t [--steer runId|all | --cancel runId|all] | read --thread id|title [--last N] | settle|unsettle --thread t | archive|unarchive --thread t | rename --thread t --title x | interrupt --thread t [--hold] | status --thread t [--json] | pending --thread t [--json] | answer --thread t [--request id] (--pick label | --answer-file path | --answers-file path | --text txt | --answers json | --decision accept|decline|... [--user-approved] [--redirect]) | diff --thread t | files --thread t [--last-turn] [--copy no] [--include path,path] | limits [--json] | snooze --thread t --until +2h|HH:MM|ISO | unsnooze --thread t | queue --thread t (--resume | --edit runId --text x | --move runId [--before runId|end | --first]) | model --thread t [--model m] [--effort e] [--provider p] | search --query q [--limit n] | tasks [--upsert ... [--prompt-file f] | --enable id | --disable id | --run id | --delete id --yes] | prs --project p [--state open] | pr --thread t [--number n] [--all] | pr --project p --repo o/r --number n | fork --thread t [--run runId] [--title x] | stop --thread t | subtasks --thread t [--all] | subagent-stop --thread t --subagent id | resume-at-reset --thread t [--cancel] | snooze-until-reset --thread t [--cancel] | watch --thread a[,b] [--state file] [--stall-min 20] [--json] | new/send ... --attach img1.png,img2.jpg | new/send ... --prompt-file p.md | send ... --no-verify | skills [list] [--from dir] [--to dir] | skills install --to dir [--from dir] [--only a,b] [--dry-run] [--force]");
 };
-if (require.main !== module) module.exports = { addStarted, startedIds, WRITE_TAGS, READ_CMDS, oneById, skillHash, args, missingValue, pickThread, pickProject, outPath, insideProject, modelSel, workspaceOf, sensitivePath, sensitiveName, SENSITIVE_NAME, isMainThread, limitLine, localT, tzName, isSettled, threadLine, decodeText, approvalAllowed, redirectText, deliveryOf, stallHint, watchSnap, watchDiff, pendingOf, requestInfo, parseWhen, parseEvery, buildAnswer, matchOption, runtimeBase };
+if (require.main !== module) module.exports = { toolVersion, fetchTimeoutMs, rpcTimeoutMs, addStarted, startedIds, WRITE_TAGS, READ_CMDS, oneById, skillHash, args, missingValue, pickThread, pickProject, outPath, insideProject, modelSel, workspaceOf, sensitivePath, sensitiveName, SENSITIVE_NAME, isMainThread, limitLine, localT, tzName, isSettled, threadLine, decodeText, approvalAllowed, redirectText, deliveryOf, stallHint, watchSnap, watchDiff, pendingOf, requestInfo, parseWhen, parseEvery, buildAnswer, matchOption, runtimeBase };
 else main().catch((e) => { const m = String(e.message).match(/"message":"([^"]{3,300})"/); const msg = m && /^\[\{"_tag":"Fail"/.test(e.message) ? m[1] : e.message; const safe = redact(msg); console.error(/^[A-Z][A-Z0-9_]{3,}[: (]/.test(msg) ? safe : `error: ${safe}`); writeState(); process.exit(1); });
