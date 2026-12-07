@@ -10,6 +10,10 @@ const { clean, cleanEvent, redact } = (() => { try { return require("./redact");
   if (e.code !== "MODULE_NOT_FOUND") throw e;
   console.error("TOOLS_INCOMPLETE: redact.js must be next to t3ctl. Reinstall the tools (t3-install-tools)."); process.exit(1);
 } })();
+const { writePrivate, copyPrivate } = (() => { try { return require("./private-file"); } catch (e) {
+  if (e.code !== "MODULE_NOT_FOUND") throw e;
+  console.error("TOOLS_INCOMPLETE: private-file.js must be next to t3ctl. Reinstall the tools (t3-install-tools)."); process.exit(1);
+} })();
 const HOME = os.homedir();
 const die = (code, msg) => { console.error(`${code}: ${msg}`); writeState(); process.exit(1); };
 // WRITE_STATE: the last line of a failed write command. "none" = no change to a thread or a scheduled task left for T3, so trying
@@ -380,8 +384,7 @@ function markHere(id, on) {
   let m = {}; try { m = JSON.parse(fs.readFileSync(HERE, "utf8")) || {}; } catch {}
   const cut = Date.now() - 7 * 864e5; for (const [k, v] of Object.entries(m)) if (!(Date.parse(v) > cut)) delete m[k];
   if (on) m[hereKey(id)] = new Date().toISOString(); else delete m[hereKey(id)];
-  const t = HERE + "." + process.pid + ".part";
-  try { fs.writeFileSync(t, JSON.stringify(m)); fs.renameSync(t, HERE); } catch { try { fs.writeFileSync(HERE, JSON.stringify(m)); fs.rmSync(t, { force: true }); } catch {} } // Windows: rename can hit a brief lock
+  try { writePrivate(HERE, JSON.stringify(m)); } catch {}
 }
 async function respond(t, requestId, body) { // mark first: t3listen may see the close before this returns
   markHere(requestId, true);
@@ -462,8 +465,7 @@ function addStarted(threadId) {
   withFileLock(STARTED, () => {
     const m = startedIds(); m[threadId] = new Date().toISOString();
     const newest = Object.entries(m).filter(([, at]) => Number.isFinite(Date.parse(at))).sort((a, b) => Date.parse(b[1]) - Date.parse(a[1])).slice(0, STARTED_KEPT);
-    const json = JSON.stringify(Object.fromEntries(newest)), t = `${STARTED}.${process.pid}.part`;
-    try { fs.writeFileSync(t, json); fs.renameSync(t, STARTED); } catch { fs.writeFileSync(STARTED, json); fs.rmSync(t, { force: true }); } // Windows: rename can hit a brief lock
+    writePrivate(STARTED, JSON.stringify(Object.fromEntries(newest)));
   });
 }
 // record: notes on this computer a thread T3 Tots started through T3's MCP, so reports and auto-resume treat it like one
@@ -510,7 +512,7 @@ async function redirect(t, r) {
   try { d = await sendText(await findThread(t.id), text); } catch (e) { why = e.message; }
   if (d === "started" || d === "steered" || d === "queued") { console.log("REDIRECTED: told the thread to skip it or use a safer way, and to carry on"); return; }
   const f = path.join(__dirname, "out", "prompts", `${new Date().toISOString().slice(0, 10)}-redirect-${hereKey(r.requestId)}.md`);
-  fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text);
+  fs.mkdirSync(path.dirname(f), { recursive: true }); writePrivate(f, text);
   throw new Error(`REDIRECT_NOT_DELIVERED: the approval was declined, but the follow-up didn't reach the thread (${why || d}). Send it with: t3ctl send --thread ${t.id} --prompt-file ${f}`);
 }
 function redirectText(approval) {
@@ -674,7 +676,7 @@ const main = async () => {
     const d = await rpc("orchestration.getFullThreadDiff", { threadId: t.id, toTurnCount: +o.turn || n }); console.log(clean(d.diff || "(empty diff - project may not be a git repo)")); }
   else if (cmd === "files") { const t = await findThread(o.thread); const fl = await changedFiles(t, !!o["last-turn"], o.include === undefined ? [] : String(o.include).split(",").map((x) => x.trim()).filter(Boolean));
     const outDir = path.join(__dirname, "out"); if (o.copy !== "no") fs.mkdirSync(outDir, { recursive: true });
-    for (const f of fl) { let note = f.skip ? `  (not copied: ${f.skip})` : ""; if (f.exists && !f.skip && o.copy !== "no") { const dst = outPath(outDir, f.root, f.path); fs.mkdirSync(path.dirname(dst), { recursive: true }); fs.copyFileSync(f.path, dst); note = ` -> ${dst}`; } console.log(`${f.exists ? "" : "(gone) "}${f.path}  [${f.why}]${note}`); }
+    for (const f of fl) { let note = f.skip ? `  (not copied: ${f.skip})` : ""; if (f.exists && !f.skip && o.copy !== "no") { const dst = outPath(outDir, f.root, f.path); fs.mkdirSync(path.dirname(dst), { recursive: true }); copyPrivate(f.path, dst); note = ` -> ${dst}`; } console.log(`${f.exists ? "" : "(gone) "}${f.path}  [${f.why}]${note}`); }
     if (!fl.length) console.log("no files found"); }
 
   else if (cmd === "status") { const t = await findThread(o.thread); const p = (await thread(t.id)).projection;
@@ -775,7 +777,7 @@ const main = async () => {
       catch (e) { if (/^(TOKEN_REJECTED|T3_NOT_REACHABLE|T3_NOT_RUNNING|NO_TOKEN)/.test(e.message)) throw e; const k = "q:" + q, msg = clean(String(e.message)).slice(0, 200);
         if (!st[k] || st[k].readError !== msg) out.push({ kind: "unreadable", threadId: q, title: q, text: msg }); st[k] = { readError: msg }; continue; }
       delete st["q:" + q]; out.push(...watchDiff(st[t.id], cur, +o["stall-min"] || 20)); st[t.id] = cur; snaps.push(cur); }
-    const tmp = `${sf}.${process.pid}.tmp`; fs.writeFileSync(tmp, JSON.stringify(st, null, 1)); fs.renameSync(tmp, sf);
+    writePrivate(sf, JSON.stringify(st, null, 1));
     if (o.json) { if (out.length) console.log(JSON.stringify(cleanEvent({ changes: out, threads: snaps.map(({ reply, ...x }) => x) }))); return; }
     for (const e of out) console.log(`${e.kind}  "${clean(e.title)}"  ${clean(e.text)}`); }
   else console.log("t3ctl record --started threadId   (after starting a thread through T3's MCP)\nt3ctl projects | models | threads [--project p] [--main] [--limit n] | new --project p --prompt t [--title x] [--model m --effort e] [--runtime approval-required/auto-accept-edits/auto/full-access] [--mode plan] [--worktree base-branch] [--wait [--timeout seconds]] | send --thread id|title --prompt t [--wait [--timeout seconds]] [--queue] | queue --thread t [--steer runId|all | --cancel runId|all] | read --thread id|title [--last N] | settle|unsettle --thread t | archive|unarchive --thread t | rename --thread t --title x | interrupt --thread t [--hold] | status --thread t [--json] | pending --thread t [--json] | answer --thread t [--request id] (--pick label | --text txt | --answers json | --decision accept|decline|... [--user-approved] [--redirect]) | diff --thread t | files --thread t [--last-turn] [--copy no] [--include path,path] | limits [--json] | snooze --thread t --until +2h|HH:MM|ISO | unsnooze --thread t | queue --thread t (--resume | --edit runId --text x | --move runId [--before runId|end | --first]) | model --thread t [--model m] [--effort e] [--provider p] | search --query q [--limit n] | tasks [--upsert ... [--prompt-file f] | --enable id | --disable id | --run id | --delete id --yes] | prs --project p [--state open] | pr --thread t [--number n] [--all] | pr --project p --repo o/r --number n | fork --thread t [--run runId] [--title x] | stop --thread t | subtasks --thread t [--all] | subagent-stop --thread t --subagent id | resume-at-reset --thread t [--cancel] | snooze-until-reset --thread t [--cancel] | watch --thread a[,b] [--state file] [--stall-min 20] [--json] | new/send ... --attach img1.png,img2.jpg | new/send ... --prompt-file p.md | send ... --no-verify | skills [list] [--from dir] [--to dir] | skills install --to dir [--from dir] [--only a,b] [--dry-run] [--force]");

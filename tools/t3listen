@@ -9,6 +9,10 @@ const { pickThread, idLike, lookupThread } = (() => { try { return require("./th
   if (e.code !== "MODULE_NOT_FOUND") throw e;
   console.error("TOOLS_INCOMPLETE: thread-match.js must be next to t3listen. Reinstall the tools (t3-install-tools)."); process.exit(1);
 } })();
+const { writePrivate, appendPrivate } = (() => { try { return require("./private-file"); } catch (e) {
+  if (e.code !== "MODULE_NOT_FOUND") throw e;
+  console.error("TOOLS_INCOMPLETE: private-file.js must be next to t3listen. Reinstall the tools (t3-install-tools)."); process.exit(1);
+} })();
 const HOME = os.homedir(), DIR = __dirname, CONF = path.join(DIR, "listen.json"), HERE = path.join(DIR, "answered-here.json"), STATE = path.join(DIR, "listen-state.json"), LOG = path.join(DIR, "listen.log"), PID = path.join(DIR, "listen.pid");
 const LABEL = process.env.T3LISTEN_LABEL || "com.t3tots.listen", TASK = process.env.T3LISTEN_LABEL || "T3 Tots listener";
 const argv = process.argv.slice(2), cmd = argv[0] && !argv[0].startsWith("--") ? argv[0] : "run", flag = (f) => argv.includes(f);
@@ -19,7 +23,7 @@ const DRY = flag("--dry-run"), ONCE = flag("--once"), TOLOG = flag("--log"), VER
 function log(...a) {
   const line = `${new Date().toISOString()} ${a.join(" ")}`;
   if (!TOLOG) return console.log(line);
-  try { if (fs.existsSync(LOG) && fs.statSync(LOG).size > 1e6) fs.renameSync(LOG, LOG + ".1"); fs.appendFileSync(LOG, line + "\n"); } catch {}
+  try { if (fs.existsSync(LOG) && fs.statSync(LOG).size > 1e6) fs.renameSync(LOG, LOG + ".1"); appendPrivate(LOG, line + "\n"); } catch {}
 }
 const die = (code, msg) => { console.error(`${code}: ${msg}`); process.exit(1); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -147,10 +151,7 @@ function loadConfig() {
   return { url: c.url, headers: c.headers || {}, machine: c.machine || os.hostname().replace(/\.local$/, ""), approvals: c.approvals === true || flag("--approvals"),
     skipStaleMinutes: staleMinutes(c.skipStaleMinutes), filters: configFilters(c.filters), routing: configRouting(c), ...reliability(c), ...configPresence(c) };
 }
-function lockDown(f) {
-  if (process.platform !== "win32") { fs.chmodSync(f, 0o600); return; }
-  try { cp.execFileSync("icacls", [f, "/inheritance:r", "/grant:r", `${process.env.USERNAME}:F`], { stdio: "ignore" }); } catch { console.error("note: couldn't restrict listen.json permissions (icacls)"); }
-}
+
 async function readHook(what) { // stdin: line 1 = webhook URL, then "Header-Name: value" lines (stops after an Authorization line, or at a blank line)
   const lines = [], rl = require("readline").createInterface({ input: process.stdin, output: process.stdin.isTTY ? process.stderr : undefined, terminal: !!process.stdin.isTTY });
   if (process.stdin.isTTY) process.stderr.write(`${what}: paste two lines from the routine panel, pressing Enter after each.\n  Line 1: Webhook URL starting https://\n  Line 2: Authorization header starting Authorization:\n`);
@@ -164,7 +165,7 @@ async function readHook(what) { // stdin: line 1 = webhook URL, then "Header-Nam
   const headers = {}; for (const l of lines) { const m = l.match(/^([A-Za-z0-9-]+):\s*(.+)$/); if (!m) die("BAD_HEADER", "header lines must look like 'Name: value'"); headers[m[1]] = m[2]; }
   return { url, headers };
 }
-function saveConf(c) { const tmp = `${CONF}.${process.pid}.part`; fs.writeFileSync(tmp, JSON.stringify(c, null, 1) + "\n", { mode: 0o600 }); fs.renameSync(tmp, CONF); lockDown(CONF); }
+function saveConf(c) { writePrivate(CONF, JSON.stringify(c, null, 1) + "\n"); }
 async function setup() {
   const { url, headers } = await readHook("T3 Tots listener setup");
   const old = readJSON(CONF, {}), c = { ...old, url, headers, machine: optv("--machine") || old.machine || os.hostname().replace(/\.local$/, ""), approvals: old.approvals === true, skipStaleMinutes: old.skipStaleMinutes ?? 1440 };
@@ -662,13 +663,8 @@ setInterval(() => { if (DRY || !C) return; if (Date.now() - pruned > 3600e3) { p
 
 // ---------- state: which requests the phone has been told about ----------
 let S = { sent: {}, finished: {}, failRepeat: {}, missed: newMissed(), pausedUntil: 0, bots: {} };
-const RENAME_BUSY = ["EBUSY", "EPERM", "EACCES"]; // Windows won't replace a file another process has open (status, a backup, antivirus)
 function saveState() {
-  if (DRY) return; const t = STATE + ".part"; fs.writeFileSync(t, JSON.stringify(S));
-  for (let i = 0; ; i++) {
-    try { fs.renameSync(t, STATE); return; }
-    catch (e) { if (i >= 40 || !RENAME_BUSY.includes(e.code)) throw e; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); }
-  }
+  if (DRY) return; writePrivate(STATE, JSON.stringify(S));
 }
 const known = new Map(); // threadId -> pendingRuntimeRequest.id last seen (null = none)
 const meta = { projects: new Map(), threads: new Map() };
