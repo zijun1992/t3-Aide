@@ -2,7 +2,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs"), os = require("os"), path = require("path");
-const { writePrivate, appendPrivate, copyPrivate } = require(path.join(__dirname, "..", "tools", "private-file"));
+const { writePrivate, appendPrivate, copyPrivate, winPrincipal, cleanOrphanDirs } = require(path.join(__dirname, "..", "tools", "private-file"));
 
 test("writePrivate, appendPrivate and copyPrivate keep generated files at 0600", { skip: process.platform === "win32" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3private-"));
@@ -28,16 +28,98 @@ test("writePrivate, appendPrivate and copyPrivate keep generated files at 0600",
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
-test("Windows locks the containing folder once, before replacements", { skip: process.platform !== "win32" }, () => {
+test("winPrincipal prefers USERDOMAIN\\USERNAME and falls back to USERNAME", () => {
+  assert.equal(winPrincipal({ USERDOMAIN: "CORP", USERNAME: "alice" }), "CORP\\alice");
+  assert.equal(winPrincipal({ USERDOMAIN: "", USERNAME: "alice" }), "alice");
+  assert.equal(winPrincipal({ USERNAME: "alice" }), "alice");
+});
+
+test("Windows locks the containing folder once with (OI)(CI)F and windowsHide, before replacements", { skip: process.platform !== "win32" }, () => {
   const cp = require("child_process"), real = cp.execFileSync, calls = [];
-  cp.execFileSync = (file, args) => { calls.push([file, args]); return Buffer.from(""); };
+  cp.execFileSync = (file, args, opts) => { calls.push([file, args, opts]); return Buffer.from(""); };
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3private-")), state = path.join(tmp, "state.json");
   try {
     writePrivate(state, "x"); writePrivate(state, "y");
     assert.equal(calls[0][0], "icacls"); assert.ok(calls[0][1].includes("/reset"), "explicit other-user ACEs are dropped");
-    assert.ok(calls[1][1].includes("/inheritance:r")); assert.ok(calls[1][1].some((a) => /^\/grant:r$/.test(a)));
+    assert.equal(calls[0][2]?.windowsHide, true, "icacls /reset hides console window");
+    assert.ok(calls[1][1].includes("/inheritance:r"));
+    const grantIdx = calls[1][1].indexOf("/grant:r");
+    assert.ok(grantIdx >= 0);
+    assert.equal(calls[1][1][grantIdx + 1], `${winPrincipal()}:(OI)(CI)F`);
+    assert.equal(calls[1][2]?.windowsHide, true, "icacls /grant:r hides console window");
     assert.equal(calls.filter((c) => c[0] === "icacls").length, 2, "the private folder is locked once; new files inherit it");
   } finally { cp.execFileSync = real; fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test("Windows real ACL test (unmocked icacls): private folder strips inheritance and written files grant only the current user", { skip: process.platform !== "win32" }, () => {
+  const cp = require("child_process");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3private-real-acl-"));
+  const state = path.join(tmp, "state.json"), src = path.join(tmp, "src.txt"), copied = path.join(tmp, "copied.txt");
+  const parseAces = (target) => {
+    const out = cp.execFileSync("icacls", [target], { encoding: "utf8", windowsHide: true });
+    const lines = out.split(/\r?\n/);
+    const aces = [];
+    for (let i = 0; i < lines.length; i++) {
+      let line = lines[i];
+      if (i === 0 && line.toLowerCase().startsWith(target.toLowerCase())) line = line.slice(target.length);
+      line = line.trim();
+      if (!line) break;
+      aces.push(line);
+    }
+    return aces;
+  };
+  try {
+    writePrivate(state, "secret-one");
+    assert.equal(fs.readFileSync(state, "utf8"), "secret-one");
+    writePrivate(state, "secret-two");
+    assert.equal(fs.readFileSync(state, "utf8"), "secret-two");
+    fs.writeFileSync(src, "copy-source");
+    copyPrivate(src, copied);
+    assert.equal(fs.readFileSync(copied, "utf8"), "copy-source");
+
+    const staging = path.join(tmp, `.t3tots-private-${process.pid}`);
+    const userLower = String(process.env.USERNAME || "").toLowerCase();
+    const dirAces = parseAces(staging);
+    assert.equal(dirAces.length, 1, `expected only current user ACE on staging dir, got: ${JSON.stringify(dirAces)}`);
+    assert.ok(dirAces[0].toLowerCase().includes(`${userLower}:`), dirAces[0]);
+    assert.match(dirAces[0], /\(OI\)\(CI\)\(F\)/);
+    assert.doesNotMatch(dirAces[0], /\(I\)/, "staging folder must not inherit parent ACLs");
+
+    for (const f of [state, copied]) {
+      const aces = parseAces(f);
+      assert.equal(aces.length, 1, `expected only current user ACE on ${f}, got: ${JSON.stringify(aces)}`);
+      assert.ok(aces[0].toLowerCase().includes(`${userLower}:`), aces[0]);
+      assert.match(aces[0], /\(F\)/);
+      assert.doesNotMatch(aces[0], /SYSTEM|Administrators|Everyone|BUILTIN\\Users|LogonSessionId/i);
+    }
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test("orphan .t3tots-private-<pid> folders for dead PIDs are cleaned up while live PIDs are kept", () => {
+  const cp = require("child_process");
+  const exited = cp.spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+  const deadPid = exited.pid || 999999;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3private-orphan-"));
+  const dead = path.join(tmp, `.t3tots-private-${deadPid}`);
+  const live = path.join(tmp, `.t3tots-private-${process.ppid}`);
+  const mine = path.join(tmp, `.t3tots-private-${process.pid}`);
+  const unrelated = path.join(tmp, ".t3tots-private-notes");
+  try {
+    for (const d of [dead, live, unrelated]) fs.mkdirSync(d);
+    fs.writeFileSync(path.join(dead, "leftover.part"), "x");
+    const removed = cleanOrphanDirs(tmp, (pid) => pid === deadPid);
+    assert.equal(removed, 1);
+    assert.equal(fs.existsSync(dead), false, "dead PID staging folder removed");
+    assert.equal(fs.existsSync(live), true, "live PID staging folder kept");
+    assert.equal(fs.existsSync(unrelated), true, "non-PID folder kept");
+
+    // End-to-end: ensurePrivateDir cleans dead orphan directories on startup
+    fs.mkdirSync(dead);
+    writePrivate(path.join(tmp, "data.json"), "ok");
+    assert.equal(fs.existsSync(dead), false, "writePrivate cleans orphan staging folder for a dead PID");
+    assert.equal(fs.existsSync(live), true, "live PID staging folder stays untouched");
+    assert.equal(fs.existsSync(mine), true, "current process staging folder stays");
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
 test("Windows writes data only after the temporary ACL is restricted", { skip: process.platform !== "win32" }, () => {
@@ -100,4 +182,5 @@ test("state, logs, watch state, prompts and copied files all use the private hel
   const t3ctl = read("t3ctl"), t3listen = read("t3listen");
   for (const needle of ["writePrivate(HERE", "writePrivate(STARTED", "writePrivate(f, text)", "copyPrivate(f.path, dst)", "writePrivate(sf"]) assert.ok(t3ctl.includes(needle), needle);
   for (const needle of ["writePrivate(CONF", "writePrivate(STATE", "appendPrivate(LOG"]) assert.ok(t3listen.includes(needle), needle);
+  assert.match(t3listen, /const sh = \([^)]*\) => cp\.execFileSync\([^)]*windowsHide:\s*true/, "t3listen sh() hides console windows");
 });
