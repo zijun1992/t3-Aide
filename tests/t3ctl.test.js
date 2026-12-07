@@ -266,7 +266,7 @@ test("approvalAllowed: decline and cancel never need anyone; any grant needs the
   for (const d of ["decline", "cancel"]) assert.equal(t.approvalAllowed(d, undefined), true, d);
   for (const d of ["accept", "acceptForSession", "approve", ""]) { assert.equal(t.approvalAllowed(d, undefined), false, d); assert.equal(t.approvalAllowed(d, "yes"), false, d); assert.equal(t.approvalAllowed(d, true), true, d); }
 });
-test("answer: an approval goes through only with --user-approved; decline --redirect keeps the thread moving, end to end", async () => {
+test("answer: approval checks, redirect and file-based answers, end to end", async (t) => {
   const fs = require("fs"), os = require("os"), http = require("http"), crypto = require("crypto"), { execFile } = require("child_process");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-answer-"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "t3ctl"), path.join(tmp, "t3ctl"));
@@ -280,8 +280,9 @@ test("answer: an approval goes through only with --user-approved; decline --redi
   const srv = http.createServer((req, res) => {
     const u = decodeURIComponent(req.url);
     if (u === "/api/orchestration/shell") return res.end(JSON.stringify({ projects: [], threads: [thread] }));
-    if (u === "/api/orchestration/threads/" + thread.id) return res.end(JSON.stringify({ projection: { thread, runs, runtimeRequests: requests.map(({ prompt, reason, ...r }) => r),
-      turnItems: requests.map((r) => ({ type: "approval_request", requestId: r.id, requestKind: "command", prompt: r.prompt, reason: r.reason, options })) } }));
+    if (u === "/api/orchestration/threads/" + thread.id) return res.end(JSON.stringify({ projection: { thread, runs, runtimeRequests: requests.map(({ prompt, reason, questions, ...r }) => r),
+      turnItems: requests.map((r) => r.kind === "user_input" ? { type: "user_input_request", requestId: r.id, questions: r.questions }
+        : { type: "approval_request", requestId: r.id, requestKind: "command", prompt: r.prompt, reason: r.reason, options }) } }));
     res.statusCode = 404; res.end("{}");
   });
   srv.on("upgrade", (req, sock) => {
@@ -310,8 +311,12 @@ test("answer: an approval goes through only with --user-approved; decline --redi
   });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   fs.mkdirSync(path.join(tmp, "t3")); fs.writeFileSync(path.join(tmp, "t3", "server-runtime.json"), JSON.stringify({ host: "127.0.0.1", port: srv.address().port }));
-  const run = (...a) => new Promise((r) => execFile(process.execPath, [path.join(tmp, "t3ctl"), ...a], { env: { ...process.env, T3_HOME: path.join(tmp, "t3") } },
-    (err, out, errOut) => r({ code: err ? err.code : 0, out: out + errOut })));
+  const runWithInput = (input, ...a) => new Promise((r) => {
+    const child = execFile(process.execPath, [path.join(tmp, "t3ctl"), ...a], { env: { ...process.env, T3_HOME: path.join(tmp, "t3") } },
+      (err, out, errOut) => r({ code: err ? err.code : 0, out: out + errOut }));
+    child.stdin.end(input);
+  });
+  const run = (...a) => runWithInput(undefined, ...a);
   const pendingReq = (id, prompt, reason) => ({ id, kind: "command", status: "pending", createdAt: "x", prompt, reason });
   const reset = (p, reason) => { requests = [pendingReq("req-1", p, reason)]; sent = []; };
   const ask = (p, ...a) => { reset(p); return run("answer", "--thread", thread.id, ...a); };
@@ -371,6 +376,34 @@ test("answer: an approval goes through only with --user-approved; decline --redi
     assert.equal(r.code, 1, r.out); assert.match(r.out, /^AMBIGUOUS/); assert.deepEqual(sent, []);
     r = await run("answer", "--thread", thread.id, "--request", "B-42", "--decision", "accept", "--user-approved");
     assert.equal(r.code, 0, r.out); assert.equal(sent.length, 1); assert.equal(sent[0].requestId, "B-42");
+
+    await t.test("answer files preserve Chinese curly quotes and accept UTF-8 stdin", async () => {
+      const text = "保留‘单引号’和“双引号”\n第二行";
+      const file = path.join(tmp, "answer text.txt");
+      fs.writeFileSync(file, "\uFEFF" + text.replace("\n", "\r\n"), "utf8");
+      const openQuestion = () => {
+        requests = [{ id: "req-text", kind: "user_input", status: "pending", questions: [{ id: "q", allowCustomAnswer: true }] }];
+        sent = [];
+      };
+      const args = ["answer", "--thread", thread.id, "--request", "req-text"];
+      openQuestion();
+      let result = await run(...args, "--answer-file", file);
+      assert.equal(result.code, 0, result.out);
+      assert.deepEqual(sent[0].answers, { q: text });
+      openQuestion();
+      result = await runWithInput(Buffer.from(text), ...args, "--answer-file", "-");
+      assert.equal(result.code, 0, result.out);
+      assert.deepEqual(sent[0].answers, { q: text });
+      openQuestion();
+      fs.writeFileSync(file, JSON.stringify({ q: text }));
+      result = await run(...args, "--answers-file", file);
+      assert.equal(result.code, 0, result.out);
+      assert.deepEqual(sent[0].answers, { q: text });
+      openQuestion();
+      result = await run(...args, "--answer-file", file, "--text", "other");
+      assert.match(result.out, /^USAGE: pass one answer format/);
+      assert.deepEqual(sent, []);
+    });
 
     // WRITE_STATE: the last line of a failed write says whether a write request reached T3
     dispatchMode = "fail"; reset("npm test"); sent = [];

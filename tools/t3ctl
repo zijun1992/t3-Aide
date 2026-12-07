@@ -80,7 +80,7 @@ function args(a = process.argv.slice(3)) { const o = {}, stray = []; Object.defi
   if (eq > 2) { o[a[i].slice(2, eq)] = a[i].slice(eq + 1); continue; }
   const k = a[i].slice(2); const v = a[i + 1] !== undefined && !a[i + 1].startsWith("--") ? a[++i] : true; o[k] = v; } } return o; }
 // flags that always take a value; "--from --to dir" must not read as --from=true
-const VALUE_FLAGS = new Set(["thread", "project", "prompt", "prompt-file", "model", "effort", "title", "mode", "attach", "timeout", "from", "to", "only", "text", "pick", "answers",
+const VALUE_FLAGS = new Set(["thread", "project", "prompt", "prompt-file", "model", "effort", "title", "mode", "attach", "timeout", "from", "to", "only", "text", "pick", "answers", "answer-file", "answers-file",
   "decision", "request", "query", "q", "limit", "last", "number", "repo", "state", "stall-min", "until", "every", "at", "days", "id", "subagent", "edit", "move", "before", "steer",
   "run", "provider", "turn", "reason", "label", "chars", "runtime", "worktree", "include", "enable", "disable", "delete", "copy", "started", "answered", "unanswered"]);
 function missingValue(o, cmd) { // --cancel takes a run id only for queue; elsewhere it is a switch
@@ -369,7 +369,7 @@ function matchOption(q, v) {
 function buildAnswer(q, v, allowText) { // v: string | string[]; returns the wire value or throws
   const list = Array.isArray(v) ? v : [v], shown = q.options.map((o) => clean(o.label)).join(" | ");
   const ambiguous = (x) => new Error(`AMBIGUOUS_OPTION: "${clean(x)}" matches several displayed options for [${q.id}] (${shown}); use the #number pick from pending --json`);
-  const notOption = (x) => new Error(`"${clean(x)}" is not an option for [${q.id}] (options: ${shown})${q.allowCustomAnswer ? "; use --text for a free-text answer" : ""}`);
+  const notOption = (x) => new Error(`"${clean(x)}" is not an option for [${q.id}] (options: ${shown})${q.allowCustomAnswer ? "; use --answer-file for a free-text answer" : ""}`);
   if (q.multiSelect && Array.isArray(v)) { const out = list.map((x) => { const m = matchOption(q, x); if (m === AMBIGUOUS) throw ambiguous(x); if (m === null) throw notOption(x); return m; }); if (!out.length) throw new Error(`no option picked for [${q.id}]`); return out; }
   if (list.length !== 1) throw new Error(`[${q.id}] takes a single answer`);
   const m = matchOption(q, list[0]); if (m === AMBIGUOUS) throw ambiguous(list[0]); if (m !== null) return q.multiSelect ? [m] : m;
@@ -397,7 +397,15 @@ async function respond(t, requestId, body) { // mark first: t3listen may see the
   markHere(requestId, true);
   try { await dispatch("runtime-request.respond", t.id, { requestId, ...body }); } catch (e) { markHere(requestId, false); throw e; }
 }
+function answerFile(file) {
+  return decodeText(fs.readFileSync(file === "-" ? 0 : file.replace(/^~(?=$|[\/\\])/, HOME)));
+}
 async function answer(o) {
+  const textFile = o["answer-file"], jsonFile = o["answers-file"];
+  if ((textFile !== undefined || jsonFile !== undefined)
+      && [textFile, jsonFile, o.pick, o.text, o.answers, o.decision].filter((v) => v !== undefined).length !== 1) {
+    throw new Error("USAGE: pass one answer format");
+  }
   const t = await findThread(o.thread);
   if (o.decision) {
     const r = await pickRequest(t, o, true); const d = String(o.decision);
@@ -412,17 +420,22 @@ async function answer(o) {
   }
   const r = await pickRequest(t, o, false); const qs = r.questions; let answers = {};
   if (!qs.length) throw new Error("this question has no readable details; answer it in T3");
-  if (o.answers !== undefined) {
-    let a; try { a = JSON.parse(String(o.answers)); } catch { throw new Error("--answers must be JSON, e.g. '{\"<question id>\":\"<option label>\"}'"); }
+  if (jsonFile !== undefined || o.answers !== undefined) {
+    const text = jsonFile !== undefined ? answerFile(jsonFile) : String(o.answers);
+    let a; try { a = JSON.parse(text); } catch { throw new Error('--answers and --answers-file take JSON, e.g. {"<question id>":"<option label>"}'); }
     if (typeof a !== "object" || !a || Array.isArray(a)) throw new Error("--answers must be a JSON object keyed by question id");
     for (const k of Object.keys(a)) if (!qs.some((q) => q.id === k)) throw new Error(`unknown question id "${k}" (ids: ${qs.map((q) => q.id).join(", ")})`);
     for (const q of qs) if (a[q.id] !== undefined) answers[q.id] = buildAnswer(q, a[q.id], true);
-  } else if (o.pick !== undefined || o.text !== undefined) {
-    if (qs.length !== 1) throw new Error(`this request has ${qs.length} questions; use --answers '{"<id>": ...}' (ids: ${qs.map((q) => q.id).join(", ")})`);
+  } else if (o.pick !== undefined || o.text !== undefined || textFile !== undefined) {
+    if (qs.length !== 1) throw new Error(`this request has ${qs.length} questions; use --answers-file <path> (ids: ${qs.map((q) => q.id).join(", ")})`);
     const q = qs[0];
-    if (o.text !== undefined) { if (!q.allowCustomAnswer) throw new Error("this question only accepts one of its options (--pick)"); answers[q.id] = String(o.text).trim(); if (!answers[q.id]) throw new Error("--text is empty"); }
+    if (o.text !== undefined || textFile !== undefined) {
+      if (!q.allowCustomAnswer) throw new Error("this question only accepts one of its options (--pick)");
+      answers[q.id] = (textFile !== undefined ? answerFile(textFile) : String(o.text)).trim();
+      if (!answers[q.id]) throw new Error(textFile !== undefined ? "--answer-file is empty" : "--text is empty");
+    }
     else { let v = String(o.pick); if (v.startsWith("[")) { try { v = JSON.parse(v); } catch { throw new Error("--pick list must be a JSON array of labels"); } } answers[q.id] = buildAnswer(q, v, false); }
-  } else throw new Error("usage: answer --thread <id|title> [--request <id>] (--pick '<option label>' | --text '<free text>' | --answers '<json>' | --decision <d> [--user-approved | --redirect])");
+  } else throw new Error("usage: answer --thread <id|title> [--request <id>] (--pick '<option label>' | --answer-file <path or -> | --answers-file <path or -> | --text '<free text>' | --answers '<json>' | --decision <d> [--user-approved | --redirect])");
   for (const q of qs) if (answers[q.id] === undefined && q.required) throw new Error(`question [${q.id}] "${q.header}" needs an answer too`);
   if (r.responseMode === "message") for (const k of Object.keys(answers)) if (Array.isArray(answers[k])) answers[k] = answers[k].join(", ");
   await respond(t, r.requestId, { answers });
@@ -787,7 +800,7 @@ const main = async () => {
     writePrivate(sf, JSON.stringify(st, null, 1));
     if (o.json) { if (out.length) console.log(JSON.stringify(cleanEvent({ changes: out, threads: snaps.map(({ reply, ...x }) => x) }))); return; }
     for (const e of out) console.log(`${e.kind}  "${clean(e.title)}"  ${clean(e.text)}`); }
-  else console.log("t3ctl record --started threadId   (after starting a thread through T3's MCP)\nt3ctl projects | models | threads [--project p] [--main] [--limit n] | new --project p --prompt t [--title x] [--model m --effort e] [--runtime approval-required/auto-accept-edits/auto/full-access] [--mode plan] [--worktree base-branch] [--wait [--timeout seconds]] | send --thread id|title --prompt t [--wait [--timeout seconds]] [--queue] | queue --thread t [--steer runId|all | --cancel runId|all] | read --thread id|title [--last N] | settle|unsettle --thread t | archive|unarchive --thread t | rename --thread t --title x | interrupt --thread t [--hold] | status --thread t [--json] | pending --thread t [--json] | answer --thread t [--request id] (--pick label | --text txt | --answers json | --decision accept|decline|... [--user-approved] [--redirect]) | diff --thread t | files --thread t [--last-turn] [--copy no] [--include path,path] | limits [--json] | snooze --thread t --until +2h|HH:MM|ISO | unsnooze --thread t | queue --thread t (--resume | --edit runId --text x | --move runId [--before runId|end | --first]) | model --thread t [--model m] [--effort e] [--provider p] | search --query q [--limit n] | tasks [--upsert ... [--prompt-file f] | --enable id | --disable id | --run id | --delete id --yes] | prs --project p [--state open] | pr --thread t [--number n] [--all] | pr --project p --repo o/r --number n | fork --thread t [--run runId] [--title x] | stop --thread t | subtasks --thread t [--all] | subagent-stop --thread t --subagent id | resume-at-reset --thread t [--cancel] | snooze-until-reset --thread t [--cancel] | watch --thread a[,b] [--state file] [--stall-min 20] [--json] | new/send ... --attach img1.png,img2.jpg | new/send ... --prompt-file p.md | send ... --no-verify | skills [list] [--from dir] [--to dir] | skills install --to dir [--from dir] [--only a,b] [--dry-run] [--force]");
+  else console.log("t3ctl record --started threadId   (after starting a thread through T3's MCP)\nt3ctl projects | models | threads [--project p] [--main] [--limit n] | new --project p --prompt t [--title x] [--model m --effort e] [--runtime approval-required/auto-accept-edits/auto/full-access] [--mode plan] [--worktree base-branch] [--wait [--timeout seconds]] | send --thread id|title --prompt t [--wait [--timeout seconds]] [--queue] | queue --thread t [--steer runId|all | --cancel runId|all] | read --thread id|title [--last N] | settle|unsettle --thread t | archive|unarchive --thread t | rename --thread t --title x | interrupt --thread t [--hold] | status --thread t [--json] | pending --thread t [--json] | answer --thread t [--request id] (--pick label | --answer-file path | --answers-file path | --text txt | --answers json | --decision accept|decline|... [--user-approved] [--redirect]) | diff --thread t | files --thread t [--last-turn] [--copy no] [--include path,path] | limits [--json] | snooze --thread t --until +2h|HH:MM|ISO | unsnooze --thread t | queue --thread t (--resume | --edit runId --text x | --move runId [--before runId|end | --first]) | model --thread t [--model m] [--effort e] [--provider p] | search --query q [--limit n] | tasks [--upsert ... [--prompt-file f] | --enable id | --disable id | --run id | --delete id --yes] | prs --project p [--state open] | pr --thread t [--number n] [--all] | pr --project p --repo o/r --number n | fork --thread t [--run runId] [--title x] | stop --thread t | subtasks --thread t [--all] | subagent-stop --thread t --subagent id | resume-at-reset --thread t [--cancel] | snooze-until-reset --thread t [--cancel] | watch --thread a[,b] [--state file] [--stall-min 20] [--json] | new/send ... --attach img1.png,img2.jpg | new/send ... --prompt-file p.md | send ... --no-verify | skills [list] [--from dir] [--to dir] | skills install --to dir [--from dir] [--only a,b] [--dry-run] [--force]");
 };
 if (require.main !== module) module.exports = { addStarted, startedIds, WRITE_TAGS, READ_CMDS, oneById, skillHash, args, missingValue, pickThread, pickProject, outPath, insideProject, modelSel, workspaceOf, sensitivePath, sensitiveName, SENSITIVE_NAME, isMainThread, limitLine, localT, tzName, isSettled, threadLine, decodeText, approvalAllowed, redirectText, deliveryOf, stallHint, watchSnap, watchDiff, pendingOf, requestInfo, parseWhen, parseEvery, buildAnswer, matchOption, runtimeBase };
 else main().catch((e) => { const m = String(e.message).match(/"message":"([^"]{3,300})"/); const msg = m && /^\[\{"_tag":"Fail"/.test(e.message) ? m[1] : e.message; const safe = redact(msg); console.error(/^[A-Z][A-Z0-9_]{3,}[: (]/.test(msg) ? safe : `error: ${safe}`); writeState(); process.exit(1); });

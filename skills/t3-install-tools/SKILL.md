@@ -55,7 +55,7 @@ PINNED = {
  "tools/thread-match.js": ["thread-match.js", "4127b89c1a4235c970e02bf450d227402ed4bf6d98b927e148463c1352918113"],
  "tools/redact.js": ["redact.js", "9ffc81743d00a35f3d8be22c3adb4b96aa1bb8660f8a3052fd226fb1946eb142"],
  "tools/private-file.js": ["private-file.js", "1266c13d6dfda2b3f85f10e8bc835e578b0105790c14ec6f64b3dac12ccd2dd5"],
- "tools/t3ctl": ["t3ctl", "ab47111e91c3383982558062221400a5363a39973f1894fd8d56e06d448132fd"],
+ "tools/t3ctl": ["t3ctl", "681362fa18f6808cb4f6a1309ea317b32bed7d420593dcfcab02994a10387d0b"],
  "tools/windows/t3ctl.cmd": ["t3ctl.cmd", "b53d3a36313f6d78c4feeba028823c836b3e64e3b42a5b33ea4a6fe73be30d6e"],
  "tools/t3listen": ["t3listen", "c6e6f7a2872d7cbfc5da780d5bb3d36dbd99f1e4bc72033246d646a164491a79"],
  "tools/windows/t3listen.cmd": ["t3listen.cmd", "2a818c7c0471268de6b065ac20e08ff849a6262d07752160ee651a29286abcf5"],

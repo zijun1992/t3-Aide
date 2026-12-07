@@ -68,8 +68,8 @@
    "path": "tools/t3ctl",
    "dest": "t3ctl",
    "kind": "tool",
-   "bytes": 87501,
-   "sha256": "ab47111e91c3383982558062221400a5363a39973f1894fd8d56e06d448132fd",
+   "bytes": 88341,
+   "sha256": "681362fa18f6808cb4f6a1309ea317b32bed7d420593dcfcab02994a10387d0b",
    "targets": [
     "macos",
     "linux",
@@ -277,8 +277,8 @@
    "path": "skills/t3-event/SKILL.md",
    "dest": "t3-event/SKILL.md",
    "kind": "skill",
-   "bytes": 5985,
-   "sha256": "984b9ca3e66f7f9a0e6b04fc3624aa88bfb09b69ff324d8d863190edcf423d5f"
+   "bytes": 6264,
+   "sha256": "bd6cdad017de0a28f6a74d0bf33880646c4170827a194951906cdcf29ecb883c"
   },
   {
    "path": "skills/t3-get-output/SKILL.md",
@@ -306,7 +306,7 @@
    "dest": "t3-install-tools/SKILL.md",
    "kind": "skill",
    "bytes": 63362,
-   "sha256": "96e0011a5a187b6d6b047b7ef3037f77ba508a113bf5ec009a752f0793ed8738"
+   "sha256": "dc7896175061faecec356e23a3ec6f202ac30e518880411db4140f2a1482542a"
   },
   {
    "path": "skills/t3-new-thread/SKILL.md",
@@ -319,8 +319,8 @@
    "path": "skills/t3-phone-answers/SKILL.md",
    "dest": "t3-phone-answers/SKILL.md",
    "kind": "skill",
-   "bytes": 21600,
-   "sha256": "826aec2ee8a8f6d335a607e88985b5a87544e9c5afdfae9534910406a722bcd2"
+   "bytes": 21805,
+   "sha256": "b43eeedfed9f7b3fd6dba7e29b64d05cb8c7b9eecf1edfbc1fd822762b66be4a"
   },
   {
    "path": "skills/t3-pm-thread/SKILL.md",
@@ -347,8 +347,8 @@
    "path": "skills/t3-reference/SKILL.md",
    "dest": "t3-reference/SKILL.md",
    "kind": "skill",
-   "bytes": 8423,
-   "sha256": "cfc9bec9d9a56e7c9411287831415afdd2018c3f2c2c41a3fe7bfe761f7d0453"
+   "bytes": 8705,
+   "sha256": "3b4fbdbb6446ef6e8a8c17beca81bc7faba84e5deb031b6f253728a8e95e1918"
   },
   {
    "path": "skills/t3-routes/SKILL.md",
@@ -417,8 +417,8 @@
    "path": "skills/t3-waiting/SKILL.md",
    "dest": "t3-waiting/SKILL.md",
    "kind": "skill",
-   "bytes": 4642,
-   "sha256": "ee0453396c9e01bc53b2ad7231721b13780f7ccb9ac0231fed1dd78087be7cbc"
+   "bytes": 4678,
+   "sha256": "a6559e698f2f6f40b26a32b7e4b8eeea5f60568d1f85340258acf91cdda56d16"
   },
   {
    "path": "skills/t3-watch/SKILL.md",

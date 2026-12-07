@@ -31,8 +31,9 @@ A choice you put to the user yourself also goes on a card, never in prose.
 ## Commands
 Call ListMachines and use the computer whose label equals the event's `machine`; ask if none matches. Run from that computer's tools folder (in memory; else `~/t3-tots`). Use `node t3ctl`, single-quote every value, and pass ids in full. A `'` inside a value: write `'\''` in zsh or bash, and `''` in Windows PowerShell.
 - That computer can't run commands now (its Grok app is off) and memory has a "T3 routes" note with a connector for it: answer a **question** through that connector with `t3_pending_request` (`respond` with the user's exact picks, then `read` to see it closed; its close event then says `answeredHere` false, so send nothing for that one). Never an approval or a decline that way: tell the user to handle it in T3 Code.
-- One question: `node t3ctl answer --thread '<threadId>' --request '<requestId>' --pick '<exact label>'`, or `--text '<their words>'` for a typed answer.
-- Several questions, or multi-select: one call with `--answers '{"<question id>": "<label>", "<id>": ["<label>", "<label>"], "<id>": "<their words>"}'`.
+- One question: use `--pick '#2'` with the selected option's stable index from `pending --json`, or use `--answer-file '<path>'` for a typed answer.
+- Several questions, multi-select, or option labels without a stable index: use `--answers-file '<path>'` with a JSON object keyed by question ID, using arrays for multiple selections.
+- Write the user's exact answers as UTF-8 with a file-writing tool. Pass the file path to the command and keep the answer text out of shell source. This preserves curly quotes in PowerShell. Either file flag also accepts `-` with a UTF-8 stdin stream.
 - An approval: add the `--decision` flags above to `node t3ctl answer --thread '<threadId>'`.
 
 What it prints:
