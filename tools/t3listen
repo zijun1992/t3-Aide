@@ -969,17 +969,39 @@ async function quitSilent(last) {
 }
 
 function watchConnection(ms) {
-  let activity = performance.now();
+  let activity = performance.now(), paused = false, timer = null;
+  const arm = (delay) => {
+    clearTimeout(timer);
+    timer = setTimeout(check, delay);
+    timer.unref();
+  };
   const check = () => {
+    timer = null;
+    if (paused) return;
     const remaining = ms - (performance.now() - activity);
     if (remaining <= 0) {
       log(`T3_NO_ACTIVITY: no working T3 connection or received message for ${ms} ms; exiting so the service can restart`);
       process.exit(1);
     }
-    setTimeout(check, Math.ceil(remaining)).unref();
+    arm(Math.ceil(remaining));
   };
-  setTimeout(check, ms).unref();
-  return () => { activity = performance.now(); };
+  arm(ms);
+  const note = () => {
+    activity = performance.now();
+    if (!paused && !timer) arm(ms);
+  };
+  note.pause = () => {
+    paused = true;
+    clearTimeout(timer);
+    timer = null;
+  };
+  note.resume = () => {
+    if (!paused) return;
+    paused = false;
+    activity = performance.now();
+    arm(ms);
+  };
+  return note;
 }
 
 function connect(ep, noteActivity) {
@@ -1007,7 +1029,13 @@ function connect(ep, noteActivity) {
         for (const v of m.values || []) work(() => onItem(ep, v, first && v.kind === "snapshot" && (first = false, true), { ws, gen }));
       }
     };
-    ws.onerror = () => {}; ws.onclose = () => { closed = true; listening = false; if (liveGen === gen) liveGen++; clearInterval(hb); busy.then(() => resolve(!first)); };
+    const done = () => {
+      if (closed) return;
+      closed = true; listening = false; if (liveGen === gen) liveGen++; clearInterval(hb);
+      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+      busy.then(() => resolve(!first));
+    };
+    ws.onerror = () => { if (ws.readyState === 0) done(); }; ws.onclose = done;
   });
 }
 // Catch-up after a restart or reconnect can take minutes on a large T3 (one read per thread that changed). It runs beside the
@@ -1075,16 +1103,17 @@ async function run() {
   if (C.filters && C.filters.ignored.length) log(`listen.json: ${C.filters.ignored.join(", ")} ${C.filters.ignored.length > 1 ? "are not settings" : "is not a setting"} this listener knows; ignored`);
   if (!DRY && S.starts.length > MAX_STARTS_PER_HOUR) reportUnhealthy("restarts", `it started ${S.starts.length} times in the last hour; listen.log there says why`).catch((err) => log("error:", err.message));
   if (ONCE) { const t0 = Date.now(), limit = (+(optv("--timeout")) || 600) * 1000; setInterval(() => { if (delivered > 0) process.exit(0); if (Date.now() - t0 > limit) { log("--once: nothing happened before the timeout"); process.exit(2); } }, 500); }
-  const noteActivity = ONCE ? () => {} : watchConnection(C.watchdogMs);
+  const noteActivity = ONCE ? Object.assign(() => {}, { pause() {}, resume() {} }) : watchConnection(C.watchdogMs);
   let delay = 2000, warned = "";
   for (;;) {
     const ep = endpoint();
-    if (!ep) { if (warned !== "nort") log("T3 Code isn't running here; waiting for it"); warned = "nort"; await sleep(30000); continue; }
+    if (!ep) { noteActivity.pause(); if (warned !== "nort") log("T3 Code isn't running here; waiting for it"); warned = "nort"; await sleep(30000); continue; }
     if (!ep.token) die("NO_TOKEN", "no `token` file next to t3listen. Ask T3 Tots to issue one first.");
+    noteActivity.resume();
     const ok = await connect(ep, noteActivity);
     if (ok) { delay = 2000; warned = ""; }
     else {
-      try { const r = await fetchWithTimeout(`${ep.base}/api/orchestration/threads/t3listen-auth-check`, { headers: ep.H }, fetch, 5000); if (r.status === 401 || r.status === 403) { if (warned !== "tok") log("TOKEN_REJECTED: the T3 Tots token expired or was revoked; ask T3 Tots to reissue it"); warned = "tok"; delay = 300000; } }
+      try { const r = await fetchWithTimeout(`${ep.base}/api/orchestration/threads/t3listen-auth-check`, { headers: ep.H }, fetch, 5000); if (r.status === 401 || r.status === 403) { noteActivity.pause(); if (warned !== "tok") log("TOKEN_REJECTED: the T3 Tots token expired or was revoked; ask T3 Tots to reissue it"); warned = "tok"; delay = 300000; } }
       catch { if (warned !== "down") log(`can't reach T3 at ${ep.base}; retrying`); warned = "down"; }
     }
     await sleep(delay); delay = Math.min(delay * 2, 60000);
@@ -1150,7 +1179,8 @@ function installArgs(self = SELF, extraArgs = extra, env = process.env) {
   if (env.T3_ALLOW_REMOTE === "1" && !args.includes("--allow-remote")) args.push("--allow-remote");
   return args;
 }
-const RESTART_MIN_MS = 5000, RESTART_MAX_MS = 300000, RESTART_RESET_MS = 600000;
+// Keep RESTART_RESET_MS strictly longer than the default 10-minute watchdog so repeated watchdog exits back off instead of resetting to 5s.
+const RESTART_MIN_MS = 5000, RESTART_MAX_MS = 300000, RESTART_RESET_MS = 900000;
 function restartDelay(previous, uptime) {
   return uptime >= RESTART_RESET_MS ? RESTART_MIN_MS : Math.min(RESTART_MAX_MS, Math.max(RESTART_MIN_MS, previous * 2));
 }
@@ -1463,5 +1493,5 @@ t3listen bot add <name> [--project p]... [--events a,b] [--everything] [--replac
 t3listen subscribe|unsubscribe <bot|main> [--project p]... [--events a,b]   change what a bot gets; events: questions, approvals, finished, cancelled, failed
 t3listen preview-finish --thread id|title   print the run-end event for a thread's latest ended run (sends nothing)
 t3listen install [--approvals] | uninstall | status   start at login (macOS LaunchAgent, Windows logon task, Linux systemd --user). T3_ALLOW_REMOTE=1 at install time is saved as --allow-remote`;
-if (require.main !== module) module.exports = { superviseLoop, windowsLauncherPath, windowsLauncherScript, windowsStartupScript, windowsTaskScript, watchdogTimeout, fetchWithTimeout, skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, staleClosing, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
+if (require.main !== module) module.exports = { superviseLoop, RESTART_RESET_MS, watchConnection, windowsLauncherPath, windowsLauncherScript, windowsStartupScript, windowsTaskScript, watchdogTimeout, fetchWithTimeout, skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, staleClosing, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
 else ({ run: flag("--supervise") ? supervise : run, setup, test, bots: botsCmd, bot: botCmd, subscribe: () => subscribeCmd(false), unsubscribe: () => subscribeCmd(true), "preview-finish": previewFinish, install: async () => install(), uninstall: async () => uninstall(), status: async () => status() }[cmd] || (async () => console.log(USAGE)))().catch((e) => { console.error("error:", e.message); process.exit(1); });

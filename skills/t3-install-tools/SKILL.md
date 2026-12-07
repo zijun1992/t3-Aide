@@ -58,7 +58,7 @@ PINNED = {
  "tools/private-file.js": ["private-file.js", "1266c13d6dfda2b3f85f10e8bc835e578b0105790c14ec6f64b3dac12ccd2dd5"],
  "tools/t3ctl": ["t3ctl", "681362fa18f6808cb4f6a1309ea317b32bed7d420593dcfcab02994a10387d0b"],
  "tools/windows/t3ctl.cmd": ["t3ctl.cmd", "0b832b6954715dfa936df97d5df024d022e1684f07a044091ff635bd5ecef21e"],
- "tools/t3listen": ["t3listen", "07f77f88d15d7f82bf19311348eaa33c9078113844261cace950beef83d8315b"],
+ "tools/t3listen": ["t3listen", "10a02c37d00fd3d79db0b10e048d26a325ee6703af96b5b3fe979dec40487890"],
  "tools/windows/t3listen.cmd": ["t3listen.cmd", "ac2e21eef38832ce2330292c565c405d9c0442a03f6a8456245b5742a624e786"],
  "tools/export.js": ["export.js", "666093930cf3f2cafa270e7859635d243e81e490d4d8fee4f89da8e1c522773b"],
  "tools/survey.js": ["survey.js", "2b7626993882eb6fccfef6bca90d366c8c3a3bc54542013e99882f36890047a1"],

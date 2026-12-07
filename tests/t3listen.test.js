@@ -63,22 +63,24 @@ test("Windows hidden launcher propagates the supervisor exit code and wscript pa
   }
 });
 
-test("supervisor retries indefinitely, caps backoff, resets it after ten minutes, and stops after a clean exit", async () => {
+test("supervisor retries indefinitely, caps backoff, resets it after RESTART_RESET_MS (staggered past the 10-minute watchdog), and stops after a clean exit", async () => {
+  assert.ok(l.RESTART_RESET_MS > l.watchdogTimeout(undefined, {}), "RESTART_RESET_MS must exceed the default watchdog");
   const signal = new AbortController().signal;
-  const exitCodes = [...Array(260).fill(2), 3, 4, 0];
+  const exitCodes = [...Array(260).fill(2), 5, 3, 4, 0];
   const waits = [], restarts = [];
   let time = 0, starts = 0;
   await l.superviseLoop(async () => {
     starts++;
     const code = exitCodes.shift();
-    if (code === 3) time += 600000;
+    if (code === 5) time += l.watchdogTimeout(undefined, {});
+    if (code === 3) time += l.RESTART_RESET_MS;
     return code;
   }, signal, (code, delay) => restarts.push([code, delay]), async (ms) => { waits.push(ms); time += ms; }, () => time);
-  assert.equal(starts, 263);
+  assert.equal(starts, 264);
   assert.deepEqual(waits.slice(0, 8), [5000, 10000, 20000, 40000, 80000, 160000, 300000, 300000]);
-  assert.ok(waits.slice(6, 260).every((ms) => ms === 300000));
-  assert.deepEqual(restarts.slice(-2), [[3, 5000], [4, 10000]]);
-  assert.equal(waits.length, 262);
+  assert.ok(waits.slice(6, 261).every((ms) => ms === 300000), "a 10-minute watchdog exit does not reset backoff to 5s");
+  assert.deepEqual(restarts.slice(-3), [[5, 300000], [3, 5000], [4, 10000]]);
+  assert.equal(waits.length, 263);
 });
 
 test("supervisor cancels a pending restart on an explicit stop", async () => {
@@ -164,6 +166,33 @@ test("watchdog, live: T3 heartbeat replies keep the listener alive", async () =>
     await fakes.sleep(2300);
     assert.equal(child.exitCode, null);
     assert.doesNotMatch(f.out, /T3_NO_ACTIVITY/);
+  } finally { await f.close(); }
+});
+
+test("watchdog, live: missing server-runtime.json (T3 not running) pauses the watchdog and triggers no restarts or unhealthy alerts", async () => {
+  const fs = require("node:fs"), fakes = require("./fake-t3"), f = await fakes.startFake();
+  try {
+    fs.unlinkSync(path.join(f.t3Home, "server-runtime.json"));
+    const child = f.start(["--supervise"], { T3LISTEN_WATCHDOG_MS: "800" });
+    await f.waitFor(() => /T3 Code isn't running here/.test(f.out), 8000, "missing runtime message");
+    await fakes.sleep(1600);
+    assert.equal(child.exitCode, null);
+    assert.doesNotMatch(f.out, /T3_NO_ACTIVITY|LISTENER_RESTART/);
+    assert.equal(f.state()?.starts?.length, 1);
+    assert.deepEqual(f.posts.filter((e) => e.event === "listener.unhealthy"), []);
+  } finally { await f.close(); }
+});
+
+test("watchdog, live: TOKEN_REJECTED wait pauses the watchdog and does not kill the worker", async () => {
+  const fakes = require("./fake-t3"), f = await fakes.startFake({}, { upgradeMode: "refuse", authStatus: 401 });
+  try {
+    const child = f.start([], { T3LISTEN_WATCHDOG_MS: "800" });
+    await f.waitFor(() => /TOKEN_REJECTED/.test(f.out), 8000, "TOKEN_REJECTED log");
+    await fakes.sleep(1600);
+    assert.equal(child.exitCode, null);
+    assert.doesNotMatch(f.out, /T3_NO_ACTIVITY/);
+    assert.equal(f.state()?.starts?.length, 1);
+    assert.deepEqual(f.posts.filter((e) => e.event === "listener.unhealthy"), []);
   } finally { await f.close(); }
 });
 

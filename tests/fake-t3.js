@@ -27,7 +27,7 @@ function readFrames(state, chunk, onText) {
   }
 }
 
-async function startFake(given = {}, { upgradeMode } = {}) {
+async function startFake(given = {}, { upgradeMode, authStatus } = {}) {
   const config = { failureWaveSeconds: 0, ...given };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen-fake-"));
   copyTools(dir);
@@ -48,6 +48,7 @@ async function startFake(given = {}, { upgradeMode } = {}) {
     const u = decodeURIComponent(req.url.split("?")[0]);
     if (u === "/api/orchestration/shell") return res.end(JSON.stringify({ projects, threads: [...threads.values()] }));
     const m = u.match(/^\/api\/orchestration\/threads\/(.+)$/);
+    if (m && m[1] === "t3listen-auth-check" && authStatus) { res.statusCode = authStatus; return res.end("{}"); }
     if (m) threadReads.set(m[1], (threadReads.get(m[1]) || 0) + 1);
     if (m && projections.has(m[1])) return setTimeout(() => res.end(JSON.stringify({ projection: { thread: threads.get(m[1]), ...projections.get(m[1]) } })), readDelay(m[1]));
     res.statusCode = 404; res.end("{}");
