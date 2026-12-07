@@ -30,11 +30,21 @@ test("fatal listener exceptions and rejections exit nonzero and redact the paylo
   } finally { await f.close(); }
 });
 
-test("listener HTTP deadlines abort response bodies and keep webhook timeouts retryable", async () => {
+test("listener HTTP deadlines abort response bodies and keep webhook timeouts retryable", async (t) => {
   const http = require("node:http");
+  const controllers = [];
+  t.mock.method(AbortSignal, "timeout", (ms) => {
+    assert.equal(ms, 250);
+    const controller = new AbortController();
+    controllers.push(controller);
+    return controller.signal;
+  });
+  let webhookReceived;
+  const receiving = new Promise((resolve) => { webhookReceived = resolve; });
   const server = http.createServer((req, res) => {
     res.writeHead(req.method === "POST" ? 503 : 200);
     res.write("incomplete");
+    if (req.method === "POST") webhookReceived();
   });
   const saved = process.env.T3LISTEN_FETCH_TIMEOUT_MS;
   process.env.T3LISTEN_FETCH_TIMEOUT_MS = "250";
@@ -42,8 +52,14 @@ test("listener HTTP deadlines abort response bodies and keep webhook timeouts re
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     const url = `http://127.0.0.1:${server.address().port}/`;
     const response = await l.fetchWithTimeout(url);
-    await assert.rejects(response.text(), { name: "TimeoutError" });
-    const result = await l.post({ event: "test" }, { config: { url }, state: { sent: {} } });
+    const body = assert.rejects(response.text(), { name: "TimeoutError" });
+    const timeout = new DOMException("Test deadline expired", "TimeoutError");
+    controllers[0].abort(timeout);
+    await body;
+    const delivery = l.post({ event: "test" }, { config: { url }, state: { sent: {} } });
+    await receiving;
+    controllers[1].abort(timeout);
+    const result = await delivery;
     assert.deepEqual(result, { ok: false, status: 0, body: "TimeoutError", retry: true, timedOut: true });
   } finally {
     if (saved === undefined) delete process.env.T3LISTEN_FETCH_TIMEOUT_MS;
