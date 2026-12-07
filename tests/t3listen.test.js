@@ -4,25 +4,63 @@ const assert = require("node:assert/strict");
 const path = require("path");
 const l = require(path.join(__dirname, "..", "tools", "t3listen"));
 
-test("Windows logon task starts the configured Node supervisor and retains scheduler recovery", () => {
-  const node = "D:\\Node 22\\node.exe", dir = "D:\\T3 Tools", script = l.windowsTaskScript(node,
-    [dir + "\\t3listen", "run", "--log", "--approvals", "--allow-remote"], dir, "Example listener", "C:\\Windows");
-  assert.match(script, /New-ScheduledTaskAction -Execute 'C:\\Windows\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe'/);
-  assert.match(script, /New-ScheduledTaskSettingsSet[^;]*-RestartCount 255 -RestartInterval \(New-TimeSpan -Minutes 1\) -MultipleInstances IgnoreNew/);
+test("Windows logon task uses GUI wscript.exe launcher and retains scheduler recovery", () => {
+  const node = "D:\\Node 22\\node.exe", dir = "D:\\T3 Tools";
+  const script = l.windowsTaskScript(dir, "Example listener", "C:\\Windows");
+  assert.match(script, /New-ScheduledTaskAction -Execute 'C:\\Windows\\System32\\wscript\.exe' -Argument '\/\/B \/\/nologo "D:\\T3 Tools\\t3listen-hidden\.vbs"' -WorkingDirectory 'D:\\T3 Tools'/);
+  assert.match(script, /New-ScheduledTaskSettingsSet[^;]*-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit \(\[TimeSpan\]::Zero\) -RestartCount 255 -RestartInterval \(New-TimeSpan -Minutes 1\) -MultipleInstances IgnoreNew/);
   assert.match(script, /New-ScheduledTaskTrigger -AtLogOn/);
   assert.match(script, /Register-ScheduledTask -TaskName 'Example listener' -Action \$a -Trigger \$t -Settings \$s/);
-  const launch = Buffer.from(script.match(/-EncodedCommand ([\w+/=]+)/)[1], "base64").toString("utf16le");
-  assert.equal(launch, `$ErrorActionPreference='Stop'; & '${node}' '${dir}\\t3listen' 'run' '--log' '--approvals' '--allow-remote' '--supervise' "--task-parent=$PID"; exit $LASTEXITCODE`);
+  const vbs = l.windowsLauncherScript(node, [dir + "\\t3listen", "run", "--log", "--approvals", "--allow-remote"]);
+  assert.ok(/^[\x00-\x7f]*$/.test(vbs), "VBS launcher should be pure ASCII for codepage-independent parsing");
+  assert.match(vbs, /CreateObject\("WScript\.Shell"\)/);
+  assert.match(vbs, /sh\.Run\(cmd, 0, True\)/);
+  assert.match(vbs, /WScript\.Quit rc/);
+  assert.match(vbs, /winmgmts:/);
+  assert.ok(vbs.includes(node));
+  assert.ok(vbs.includes(dir + "\\t3listen"));
+  for (const arg of ["run", "--log", "--approvals", "--allow-remote", "--supervise", "--task-parent="]) {
+    assert.ok(vbs.includes(arg), `VBS launcher missing ${arg}`);
+  }
+  const unicodeVbs = l.windowsLauncherScript("C:\\\u4e2d\u6587\\node.exe", ["C:\\\u4e2d\u6587\\t3listen", "run", "--log"]);
+  assert.ok(/^[\x00-\x7f]*$/.test(unicodeVbs), "VBS launcher encodes non-ASCII paths as ChrW()");
+  assert.match(unicodeVbs, /ChrW\(20013\) & ChrW\(25991\)/);
+  const startup = l.windowsStartupScript("C:\\Startup\\Example listener.lnk", dir, "C:\\Windows");
+  assert.match(startup, /\$l\.TargetPath='C:\\Windows\\System32\\wscript\.exe'/);
+  assert.match(startup, /\$l\.Arguments='\/\/B \/\/nologo "D:\\T3 Tools\\t3listen-hidden\.vbs"'/);
+  assert.doesNotMatch(startup, /conhost\.exe/i);
 });
 
-test("Windows hidden action propagates the supervisor exit code to Task Scheduler", { skip: process.platform !== "win32" }, () => {
-  const { spawnSync } = require("node:child_process");
-  // Exercise the real action without registering a scheduled task.
-  const script = l.windowsTaskScript(process.execPath, ["-e", "process.exit(59)", "--"], __dirname, "Unused");
-  const encoded = script.match(/-EncodedCommand ([\w+/=]+)/)[1];
-  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
-    { encoding: "utf8", timeout: 15000, windowsHide: true });
-  assert.equal(result.status, 59, result.error?.message || result.stderr);
+test("Windows task and startup actions do not execute a console host", () => {
+  const dir = "D:\\T3 Tools";
+  const taskScript = l.windowsTaskScript(dir, "Example listener", "C:\\Windows");
+  const execute = taskScript.match(/-Execute '([^']+)'/)?.[1] || "";
+  assert.ok(execute, "task action must specify -Execute");
+  assert.doesNotMatch(execute, /(?:powershell|pwsh|cmd|node|conhost)\.exe$/i);
+  assert.doesNotMatch(taskScript, /-EncodedCommand|-WindowStyle Hidden/i);
+  const startupScript = l.windowsStartupScript("C:\\Startup\\Example listener.lnk", dir, "C:\\Windows");
+  const target = startupScript.match(/\$l\.TargetPath='([^']+)'/)?.[1] || "";
+  assert.ok(target, "startup shortcut must specify TargetPath");
+  assert.doesNotMatch(target, /(?:powershell|pwsh|cmd|node|conhost)\.exe$/i);
+});
+
+test("Windows hidden launcher propagates the supervisor exit code and wscript parent PID", { skip: process.platform !== "win32" }, () => {
+  const fs = require("node:fs"), os = require("node:os"), { spawnSync } = require("node:child_process");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen vbs "));
+  try {
+    const vbsPath = l.windowsLauncherPath(tmpDir);
+    const outPath = path.join(tmpDir, "result.json");
+    const probe = 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ ppid: process.ppid, argv: process.argv.slice(2) })); process.exit(59)';
+    fs.writeFileSync(vbsPath, l.windowsLauncherScript(process.execPath, ["-e", probe, outPath, "--"]), "ascii");
+    const wscript = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "wscript.exe");
+    const result = spawnSync(wscript, ["//B", "//nologo", vbsPath], { encoding: "utf8", timeout: 15000 });
+    assert.equal(result.status, 59, result.error?.message || result.stderr);
+    const data = JSON.parse(fs.readFileSync(outPath, "utf8"));
+    assert.ok(data.argv.includes("--supervise"), `expected --supervise in ${JSON.stringify(data.argv)}`);
+    assert.ok(data.argv.includes(`--task-parent=${data.ppid}`), `expected --task-parent=${data.ppid} in ${JSON.stringify(data.argv)}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("supervisor retries indefinitely, caps backoff, resets it after ten minutes, and stops after a clean exit", async () => {
