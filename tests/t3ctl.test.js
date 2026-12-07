@@ -64,6 +64,18 @@ test("watchDiff: usage limit is reported with the reset time", () => {
   const b = t.watchSnap(th({ status: "failed", lastErrorClass: "usage_limit", lastError: { message: "limit" }, usageLimitResetAt: "2026-01-01T05:00:00Z" }), proj("x"), now + 6e4);
   const ev = t.watchDiff(a, b, 20, now + 6e4); assert.ok(ev.some((e) => e.kind === "limit" && /05:00/.test(e.text)));
 });
+test("watchSnap: a secret is redacted before the length cap can split it", () => {
+  const key = "sk-proj-" + "a".repeat(24);
+  const message = "-".repeat(185) + key;
+  const snap = t.watchSnap(th({ lastError: { message } }), proj("-".repeat(270) + key), Date.now());
+  assert.match(snap.error, /\[redacted\]/); assert.equal(snap.error.includes(key), false);
+  assert.match(snap.reply, /\[redacted\]/); assert.equal(snap.reply.includes(key), false);
+  const prompt = "-".repeat(150) + key;
+  const pending = t.watchSnap(th(), proj("idle", { runtimeRequests: [{ id: "req1", kind: "command", status: "pending", createdAt: "x" }],
+    turnItems: [{ type: "assistant_message", text: "idle" }, { type: "approval_request", requestId: "req1", requestKind: "command", prompt, reason: key }] }), Date.now());
+  assert.equal(pending.pending[0].prompt.includes(key), false); assert.match(pending.pending[0].prompt, /\[redacted\]/);
+  assert.equal(pending.pending[0].reason.includes(key), false); assert.equal(pending.pending[0].reason, "[redacted]");
+});
 
 test("parseEvery and parseWhen", () => {
   assert.equal(t.parseEvery("30m"), 30 * 6e4); assert.throws(() => t.parseEvery("10s"));
@@ -225,6 +237,7 @@ test("findThread: archivedThreads are searched like search/preview-finish", asyn
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-find-"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "t3ctl"), path.join(tmp, "t3ctl"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js"));
+  fs.copyFileSync(path.join(__dirname, "..", "tools", "redact.js"), path.join(tmp, "redact.js"));
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const threads = [{ id: "live-thread-01", title: "Live One", status: "idle" }];
   const archivedThreads = [{ id: "arch-thread-99", title: "Old archived", status: "completed" }];
@@ -257,6 +270,7 @@ test("answer: an approval goes through only with --user-approved; decline --redi
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-answer-"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "t3ctl"), path.join(tmp, "t3ctl"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js"));
+  fs.copyFileSync(path.join(__dirname, "..", "tools", "redact.js"), path.join(tmp, "redact.js"));
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const thread = { id: "thread-approve-01", title: "Approve me", status: "idle" };
   const options = [{ decision: "accept", label: "Allow" }, { decision: "acceptForSession", label: "Always allow" }, { decision: "decline", label: "Deny" }];
@@ -400,6 +414,7 @@ async function fakeT3({ shell, projection = () => ({}), onRpc = () => ({}) }) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-fake-"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "t3ctl"), path.join(tmp, "t3ctl"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js"));
+  fs.copyFileSync(path.join(__dirname, "..", "tools", "redact.js"), path.join(tmp, "redact.js"));
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const srv = http.createServer((req, res) => {
     const u = decodeURIComponent(req.url);

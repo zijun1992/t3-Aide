@@ -102,7 +102,7 @@ The full translation table is in t3-reference "Windows shell translations". The 
 An `$env:` setting stays for the rest of the session, so clear it after use: `$env:T3_Q='x'; py -3 t3q.py thread; Remove-Item Env:T3_Q`.
 
 ## Tools on each computer
-The tools folder is the one saved in memory at setup. If memory has none, use `~/t3-tots` (Windows `%USERPROFILE%\t3-tots`) if it exists, else ask, and save the answer to memory. A new install defaults to `~/t3-tots`. Every script works from wherever it lives and reads the `token` file next to it. `t3ctl` and `t3listen` also need `thread-match.js` next to them.
+The tools folder is the one saved in memory at setup. If memory has none, use `~/t3-tots` (Windows `%USERPROFILE%\t3-tots`) if it exists, else ask, and save the answer to memory. A new install defaults to `~/t3-tots`. Every script works from wherever it lives and reads the `token` file next to it. `t3ctl` also needs `thread-match.js` and `redact.js` next to it; `t3listen` needs `thread-match.js`.
 
 Run scripts from the tools folder. Use `python3` on macOS and Linux. On Windows use `py -3`, else `python`, and never the bare `python3` Store alias. Run Node scripts as `node <file>`. On Windows always run `node t3ctl` and `node t3listen`, never the `.cmd` wrappers, which drop double quotes. A value that starts with `--` goes in as `--key=value`, for example `--text=--force`. Minimum versions: Python 3.8 (3.9 for report.py), Node 22 for `t3ctl` and `t3listen`, Node 18 for `export.js` and `survey.js`.
 
