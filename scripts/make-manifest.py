@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Rewrite manifest.json from the files in this repo.
+"""Regenerate tool pins and manifest.json from the files in this repo.
 
 Usage: python3 scripts/make-manifest.py [--check]
 The version comes from VERSION. Tools are listed in TOOLS below; every file under skills/<name>/ is added.
---check writes nothing and exits 1 if manifest.json is out of date.
+--check writes nothing and exits 1 if the pins or manifest are out of date.
 
 Each entry: path (in the repo), dest (where it goes), kind (tool or skill), bytes, sha256.
 Tools also have targets (which computers get them) and purpose. A tool's dest is relative to the
@@ -62,8 +62,7 @@ def entry(path, dest, kind, **extra):
     return {"path": path, "dest": dest, "kind": kind, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), **extra}
 
 
-def build(version):
-    files = [entry(p, d, "tool", targets=t, purpose=why) for p, d, t, why in TOOLS]
+def build(version, files):
     shipped = {p for p, *_ in TOOLS}
     loose = sorted(set(repo_files("tools")) - shipped)
     if loose: raise SystemExit("UNLISTED_TOOL: add these to TOOLS in scripts/make-manifest.py: " + ", ".join(loose))
@@ -77,14 +76,46 @@ def build(version):
             "files": files}
 
 
+def update_pins(version, files, check):
+    installer = ROOT / "skills/t3-install-tools/SKILL.md"
+    getting_started = ROOT / "skills/t3-getting-started/SKILL.md"
+    rows = ",\n".join(f' {json.dumps(f["path"])}: {json.dumps([f["dest"], f["sha256"]])}' for f in files)
+    changes = {
+        installer: [
+            (r'PIN = "[^"]+"', f'PIN = "{version}"'),
+            (r"pins release `[^`]+`", f"pins release `{version}`"),
+            (r"(?s)\bPINNED = \{\n.*?\n\}", "PINNED = {\n" + rows + "\n}"),
+        ],
+        getting_started: [
+            (r"(the one t3-install-tools pins \(`)[^`]+", rf"\g<1>{version}"),
+            (rf"(https://raw\.githubusercontent\.com/{REPO}/)[^/]+(/assets/avatar\.png \\)", rf"\g<1>{version}\2"),
+        ],
+    }
+    for file, rules in changes.items():
+        old = file.read_bytes().decode("utf-8")
+        new = old
+        for pattern, replacement in rules:
+            new, count = re.subn(pattern, replacement, new, count=1)
+            if not count:
+                raise SystemExit(f"PIN_MISSING: {file.relative_to(ROOT)}")
+        if new == old:
+            continue
+        if check:
+            raise SystemExit(f"PINS_STALE: {file.relative_to(ROOT)} (run: python3 scripts/make-manifest.py)")
+        file.write_bytes(new.encode("utf-8"))
+
+
 def main() -> int:
     version = (ROOT / "VERSION").read_text().strip()
-    m = build(version)
+    check = "--check" in sys.argv[1:]
+    files = [entry(p, d, "tool", targets=t, purpose=why) for p, d, t, why in TOOLS]
+    update_pins(version, files, check)
+    m = build(version, files)
     new = json.dumps(m, indent=1, ensure_ascii=False) + "\n"
     path = ROOT / "manifest.json"
     old = path.read_bytes().decode("utf-8") if path.exists() else ""
     counts = f"{sum(f['kind'] == 'tool' for f in m['files'])} tool files, {len({f['dest'].split('/')[0] for f in m['files'] if f['kind'] == 'skill'})} skills, {version}"
-    if "--check" in sys.argv[1:]:
+    if check:
         if old != new:
             print("MANIFEST_STALE: manifest.json (run: python3 scripts/make-manifest.py)")
             return 1
