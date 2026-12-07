@@ -720,7 +720,121 @@ test("WRITE_STATE: every request t3ctl can send is listed as a write or as a rea
 test("usage lists the options skills pass to new, and a held queue tells the bot to ask first", () => {
   const { execFileSync } = require("child_process"), file = path.join(__dirname, "..", "tools", "t3ctl");
   const usage = execFileSync(process.execPath, [file], { encoding: "utf8" });
-  for (const flag of ["--runtime approval-required/auto-accept-edits/auto/full-access", "--title x", "--mode plan", "record --started"]) assert.ok(usage.includes(flag), `usage names ${flag}`);
+  for (const flag of ["--version", "--runtime approval-required/auto-accept-edits/auto/full-access", "--title x", "--mode plan", "record --started"]) assert.ok(usage.includes(flag), `usage names ${flag}`);
   const held = require("fs").readFileSync(file, "utf8").match(/QUEUE_HELD: [^`]*/)[0];
   assert.match(held, /Ask the user before starting it/); assert.doesNotMatch(held, /Start it with/);
+});
+
+test("--version: prints VERSION from next to t3ctl or repo root without needing T3 or a token", () => {
+  const fs = require("fs"), os = require("os"), { spawnSync } = require("child_process");
+  const expected = fs.readFileSync(path.join(__dirname, "..", "VERSION"), "utf8").trim();
+  const r1 = spawnSync(process.execPath, [path.join(__dirname, "..", "tools", "t3ctl"), "--version"], { encoding: "utf8" });
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.equal(r1.stdout.trim(), expected);
+  const bad = spawnSync(process.execPath, [path.join(__dirname, "..", "tools", "t3ctl"), "--version", "extra"], { encoding: "utf8" });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /^USAGE:/);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-ver-"));
+  try {
+    fs.writeFileSync(path.join(tmp, "VERSION"), "v9.8.7-aide.1\n");
+    assert.equal(t.toolVersion(tmp), "v9.8.7-aide.1");
+    fs.unlinkSync(path.join(tmp, "VERSION"));
+    fs.writeFileSync(path.join(tmp, "manifest.json"), JSON.stringify({ version: "v9.8.7-rc.2" }));
+    assert.equal(t.toolVersion(tmp), "v9.8.7-rc.2");
+    fs.unlinkSync(path.join(tmp, "manifest.json"));
+    assert.equal(t.toolVersion(tmp), "unknown");
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test("HTTP timeout and ws.onclose: stalled HTTP requests time out and abrupt WS closes reject immediately", async () => {
+  const fs = require("fs"), os = require("os"), http = require("http"), crypto = require("crypto"), { execFile } = require("child_process");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-net-"));
+  for (const f of ["t3ctl", "thread-match.js", "redact.js", "private-file.js"]) fs.copyFileSync(path.join(__dirname, "..", "tools", f), path.join(tmp, f));
+  fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
+  let mode = "hang-headers";
+  const srv = http.createServer((req, res) => {
+    if (mode === "hang-headers") return; // never reply
+    if (mode === "hang-body") { res.writeHead(200, { "content-type": "application/json" }); res.write('{"projects":'); return; }
+    res.end(JSON.stringify({ projects: [], threads: [{ id: "t-ws-1", title: "WS Close", status: "idle" }] }));
+  });
+  srv.on("upgrade", (req, sock) => {
+    const accept = crypto.createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+    sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    sock.once("data", () => {
+      // Send a clean WebSocket close frame (status 1001 Going Away) with no Exit message.
+      sock.end(Buffer.from([0x88, 0x02, 0x03, 0xe9]));
+    });
+    sock.on("error", () => {});
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  fs.mkdirSync(path.join(tmp, "t3"));
+  fs.writeFileSync(path.join(tmp, "t3", "server-runtime.json"), JSON.stringify({ host: "127.0.0.1", port: srv.address().port }));
+  const run = (env, ...a) => new Promise((r) => execFile(process.execPath, [path.join(tmp, "t3ctl"), ...a],
+    { env: { ...process.env, T3_HOME: path.join(tmp, "t3"), ...env } }, (err, out, errOut) => r({ code: err ? err.code : 0, out: out + errOut })));
+  try {
+    mode = "hang-headers";
+    let t0 = Date.now();
+    let r = await run({ T3_FETCH_TIMEOUT_MS: "250" }, "projects");
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /T3_NOT_REACHABLE:.*TimeoutError/);
+    assert.ok(Date.now() - t0 < 5000, "headers timeout returns promptly");
+
+    mode = "hang-body";
+    t0 = Date.now();
+    r = await run({ T3_FETCH_TIMEOUT_MS: "250" }, "projects");
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /T3_NOT_REACHABLE:.*TimeoutError/);
+    assert.ok(Date.now() - t0 < 5000, "body timeout returns promptly");
+
+    mode = "ok";
+    t0 = Date.now();
+    r = await run({ T3_RPC_TIMEOUT_MS: "15000" }, "rename", "--thread", "t-ws-1", "--title", "New");
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /ws closed before reply \(code 1001\)/);
+    assert.ok(Date.now() - t0 < 5000, "ws.onclose rejects immediately without waiting for rpc timeout");
+  } finally { srv.closeAllConnections(); srv.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test("settle and unsettle handle archived threads cleanly without crashing", async () => {
+  const archived = { id: "arch-thread-01", title: "Archived one", status: "idle", archivedAt: "2026-01-01T00:00:00Z" };
+  const archivedNoFlag = { id: "arch-thread-02", title: "Archived legacy", status: "idle", settledAt: "2026-01-02T00:00:00Z", settledOverride: "settled" };
+  const active = { id: "live-thread-01", title: "Live one", status: "idle", settledAt: null, settledOverride: null };
+  const dispatches = [];
+  const t3 = await fakeT3({
+    shell: () => ({ projects: [], threads: [active], archivedThreads: [archived, archivedNoFlag] }),
+    onRpc: (tag, payload) => { dispatches.push({ tag, payload }); return {}; },
+  });
+  try {
+    let r = await t3.run("settle", "--thread", archived.id);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /is archived \(skipped settle\)/);
+    assert.deepEqual(dispatches, [], "settle skips archived threads without dispatching");
+
+    r = await t3.run("unsettle", "--thread", archived.id);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /^THREAD_ARCHIVED:.*unarchive it first/);
+    assert.match(r.out, /WRITE_STATE: none/);
+    assert.deepEqual(dispatches, []);
+
+    r = await t3.run("settle", "--thread", archivedNoFlag.id);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /settled "Archived legacy"  settledAt=2026-01-02T00:00:00Z  settledOverride=settled/);
+    assert.equal(dispatches.length, 1);
+
+    r = await t3.run("settle", "--thread", active.id);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /settled "Live one"/);
+  } finally { t3.close(); }
+});
+
+test("requestInfo picks the newest turnItem when several share a requestId", () => {
+  const req = { id: "req-dup", kind: "user_input", status: "pending", createdAt: "2026-01-01T00:00:00Z" };
+  const p = {
+    runtimeRequests: [req],
+    turnItems: [
+      { type: "user_input_request", requestId: "req-dup", questions: [{ id: "q", header: "Old", question: "Old?", options: [{ label: "A" }] }] },
+      { type: "user_input_request", requestId: "req-dup", questions: [{ id: "q", header: "New", question: "New?", options: [{ label: "B" }] }] },
+    ],
+  };
+  assert.equal(t.requestInfo(p, req).questions[0].question, "New?");
 });

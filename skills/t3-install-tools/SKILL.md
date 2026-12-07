@@ -52,13 +52,13 @@ import difflib, hashlib, json, os, pathlib, re, shutil, subprocess, sys, time, u
 REPO = "zijun1992/t3-Aide"; PIN = "v1.5.2-aide.2"
 PINNED = {
  "tools/t3q.py": ["t3q.py", "b9829ac6521b03d69c37aae39171cad49b82fd00659b4939bb3c168f79b5852c"],
- "tools/t3node.py": ["t3node.py", "3025ff1c79952a3e417919442f3d06d2cb7fddcfb35f23bb3ce73b907af8ad74"],
+ "tools/t3node.py": ["t3node.py", "8207b414f1a59b16339521d5b803f7878b5555c1593750b1703e18e5f6893589"],
  "tools/thread-match.js": ["thread-match.js", "4127b89c1a4235c970e02bf450d227402ed4bf6d98b927e148463c1352918113"],
  "tools/redact.js": ["redact.js", "9ffc81743d00a35f3d8be22c3adb4b96aa1bb8660f8a3052fd226fb1946eb142"],
- "tools/private-file.js": ["private-file.js", "418413f84b3deca783d5f532787159403f9c0be2353ae9b6530413bbcaa82957"],
- "tools/t3ctl": ["t3ctl", "76b82c5f87ad50376f7d423a649f57f1bb6ae1807f42d607435bce951996391d"],
+ "tools/private-file.js": ["private-file.js", "34ecbc7ac632703e54eb5fd0d324874eae5b80063625f92ec7bdd6cf9be82cf3"],
+ "tools/t3ctl": ["t3ctl", "eb14a0da1a532e6c96a23c0e4dfc92de675e5d99274e09e1f2c239137a44573c"],
  "tools/windows/t3ctl.cmd": ["t3ctl.cmd", "0b832b6954715dfa936df97d5df024d022e1684f07a044091ff635bd5ecef21e"],
- "tools/t3listen": ["t3listen", "d924e0aa3fd9b295526016a398aa72af5e3c66feaf2e1b889ca74a4ffd0fd2b8"],
+ "tools/t3listen": ["t3listen", "7fc2b7a433638d45d29afe13a13f46fcc46c27648a61a4139c75bc68ac66d792"],
  "tools/windows/t3listen.cmd": ["t3listen.cmd", "ac2e21eef38832ce2330292c565c405d9c0442a03f6a8456245b5742a624e786"],
  "tools/export.js": ["export.js", "2f5f285a36df47f8de2d6e5f5852abcf8bffaeec1762cd40f6d130c63ff8f429"],
  "tools/survey.js": ["survey.js", "5c4aeee75a72360df3f9eb241ce551901b4c898609eee4c52a69dd3f0738aceb"],
@@ -372,14 +372,40 @@ def skills(tag, write=False, show=None, placeholders=False, base=None, base_src=
         print(f"OK skills {tag}: {len(todo)} prepared in {out} (apply in PLAN.json order, t3-install-tools last)" + (f"; {len(ask)} to ask the owner about (ask_the_owner in PLAN.json)" if ask else "") + (f"; live copies backed up in {back}" if back else ""))
     if state: save_state({s: r for s, r in state.items() if s in live})
 def vt(v):
-    # Version sort key: (major, minor, patch, aide_rev).
-    # Upstream releases without -aide.<N> get aide_rev = 0, so:
-    # v1.5.2 < v1.5.2-aide.1 < v1.5.2-aide.2 < v1.5.3 (never downgrade across aide revisions).
-    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:-aide\.(\d+))?(?:$|[+-])", str(v).strip())
+    # Version sort key: (major, minor, patch, base_final, base_pre, aide_rev, aide_final, aide_pre).
+    # Pre-releases (alpha/beta/rc) sort before their release; -aide.<N> revisions sort after their base release:
+    # v1.5.2-rc.1 < v1.5.2-rc.2 < v1.5.2 < v1.5.2-aide.1-rc.1 < v1.5.2-aide.1 < v1.5.2-aide.2 < v1.5.3-rc.1 < v1.5.3.
+    def pre_key(text):
+        out = []
+        for tok in re.split(r"[.-]", text):
+            if not tok:
+                continue
+            if tok.isdigit():
+                out.append((0, int(tok), ""))
+            else:
+                m2 = re.fullmatch(r"([A-Za-z]+)(\d+)", tok)
+                if m2:
+                    out.append((1, 0, m2.group(1).lower()))
+                    out.append((0, int(m2.group(2)), ""))
+                else:
+                    out.append((1, 0, tok.lower()))
+        return tuple(out)
+    raw = str(v).strip().split("+", 1)[0]
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$", raw)
     if m:
-        return (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4) or 0))
-    nums = [int(x) for x in re.findall(r"\d+", str(v))]
-    return tuple((nums + [0, 0, 0, 0])[:4])
+        maj, minor, patch, rest = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4) or ""
+        if not rest:
+            return (maj, minor, patch, 1, (), 0, 1, ())
+        ma = re.search(r"(?:^|-)aide\.(\d+)(?:-(.+))?$", rest)
+        if ma:
+            base_pre_str = rest[:ma.start()].rstrip("-")
+            aide_rev = int(ma.group(1))
+            aide_pre_str = ma.group(2) or ""
+            return (maj, minor, patch, 0 if base_pre_str else 1, pre_key(base_pre_str) if base_pre_str else (), aide_rev, 0 if aide_pre_str else 1, pre_key(aide_pre_str) if aide_pre_str else ())
+        return (maj, minor, patch, 0, pre_key(rest), 0, 1, ())
+    nums = [int(x) for x in re.findall(r"\d+", raw)]
+    a, b, c = (nums + [0, 0, 0])[:3]
+    return (a, b, c, 1, (), 0, 1, ())
 cmd = args[0] if args else "box"
 if cmd == "box":
     cur = (DST / "VERSION").read_text().strip() if (DST / "VERSION").exists() else ""

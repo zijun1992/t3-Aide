@@ -7,11 +7,11 @@ const fs = require("fs"), path = require("path"), crypto = require("crypto"), cp
 const BUFFER = new Int32Array(new SharedArrayBuffer(4)), BUSY = new Set(["EBUSY", "EPERM", "EACCES"]);
 const privateDirs = new Set(), secured = new Set();
 
-function rename(tmp, file) {
+function rename(tmp, file, removeOnFail = true) {
   for (let i = 0; ; i++) {
     try { fs.renameSync(tmp, file); return; }
     catch (e) {
-      if (i >= 40 || !BUSY.has(e.code)) { try { fs.rmSync(tmp, { force: true }); } catch {} throw e; }
+      if (i >= 40 || !BUSY.has(e.code)) { if (removeOnFail) try { fs.rmSync(tmp, { force: true }); } catch {} throw e; }
       Atomics.wait(BUFFER, 0, 0, 25); // Windows won't replace a file another process has open
     }
   }
@@ -103,15 +103,52 @@ function writePrivate(file, data, mode = 0o600) {
   return file;
 }
 
-function appendPrivate(file, data, mode = 0o600) {
-  if (!fs.existsSync(file)) { writePrivate(file, data, mode); return file; } // rotation recreated the log: use private staging
-  if (!secured.has(file)) {
-    const old = fs.readFileSync(file);
-    writePrivate(file, Buffer.concat([old, Buffer.from(data)]), mode); // never reset an existing file's ACL
-    return file;
+function withFileLock(file, change, { timeoutMs = 5000, staleMs = 15000, busyMessage } = {}) {
+  const lock = `${file}.lock`, giveUpAt = Date.now() + timeoutMs;
+  for (;;) {
+    try { fs.closeSync(fs.openSync(lock, "wx")); break; } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      try { if (Date.now() - fs.statSync(lock).mtimeMs > staleMs) fs.rmSync(lock, { force: true }); } catch {}
+      if (Date.now() > giveUpAt) throw new Error(busyMessage || `another process is writing ${path.basename(file)}; try again`);
+      Atomics.wait(BUFFER, 0, 0, 25);
+    }
   }
-  fs.appendFileSync(file, data, { mode }); // mode applies only if the file disappeared since the check
-  return file;
+  try { return change(); } finally { try { fs.rmSync(lock, { force: true }); } catch {} }
+}
+
+function appendPrivate(file, data, opts = 0o600) {
+  const mode = typeof opts === "number" ? opts : (opts && opts.mode) || 0o600;
+  const maxBytes = typeof opts === "object" && opts && Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : 0;
+  return withFileLock(file, () => {
+    if (maxBytes > 0 && fs.existsSync(file)) {
+      let size = 0;
+      try { size = fs.statSync(file).size; } catch {}
+      if (size > maxBytes) {
+        try { rename(file, file + ".1", false); secured.delete(file); } catch {}
+      }
+    }
+    if (!fs.existsSync(file)) { writePrivate(file, data, mode); return file; } // created or rotated: use private staging
+    if (!secured.has(file)) {
+      if (process.platform !== "win32") {
+        const st = fs.lstatSync(file);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          fs.unlinkSync(file);
+          writePrivate(file, data, mode);
+          return file;
+        }
+        if ((st.mode & 0o077) !== 0) fs.chmodSync(file, mode);
+        secured.add(file);
+        fs.appendFileSync(file, data, { mode });
+        return file;
+      }
+      // On Windows, serialize read-modify-write under the file lock so concurrent writers never clobber each other.
+      const old = fs.readFileSync(file);
+      writePrivate(file, Buffer.concat([old, Buffer.from(data)]), mode);
+      return file;
+    }
+    fs.appendFileSync(file, data, { mode });
+    return file;
+  });
 }
 
 function copyPrivate(src, dst, mode = 0o600) {
@@ -138,4 +175,4 @@ function copyPrivate(src, dst, mode = 0o600) {
   return dst;
 }
 
-module.exports = { writePrivate, appendPrivate, copyPrivate, lockDown, winPrincipal, pidGone, cleanOrphanDirs };
+module.exports = { writePrivate, appendPrivate, copyPrivate, withFileLock, lockDown, winPrincipal, pidGone, cleanOrphanDirs };

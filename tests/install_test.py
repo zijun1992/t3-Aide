@@ -39,6 +39,43 @@ class NodeLauncher(unittest.TestCase):
         with mock.patch.object(subprocess, "check_output", return_value=b"v22.0.0\n"):
             self.assertEqual(launch["node_version"](candidate), "v22.0.0")
 
+    def test_nodes_on_path_iterates_past_old_node_and_handles_quoted_empty_duplicate_entries(self):
+        import runpy
+        launch = runpy.run_path(str(ROOT / "tools/t3node.py"))
+        exe_name = "node.exe" if os.name == "nt" else "node"
+        with tempfile.TemporaryDirectory(prefix="t3node-path-") as directory:
+            root = pathlib.Path(directory)
+            old_dir = root / "old"
+            new_dir = root / "new node"
+            old_dir.mkdir(); new_dir.mkdir()
+            old_node = old_dir / exe_name
+            new_node = new_dir / exe_name
+            old_node.write_text("", encoding="utf-8")
+            new_node.write_text("", encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(old_node, 0o755)
+                os.chmod(new_node, 0o755)
+            path_env = os.pathsep.join(["", "./relative", f'"{old_dir}"', str(old_dir), f'"{new_dir}"'])
+            found = list(launch["nodes_on_path"](path_env))
+            self.assertEqual(found, [old_node, new_node])
+
+            # main(--version) skips Node 20 in the first PATH entry and succeeds with Node 22 in the second.
+            def fake_check_output(cmd, **kwargs):
+                if pathlib.Path(cmd[0]) == old_node:
+                    return b"v20.19.1\n"
+                if pathlib.Path(cmd[0]) == new_node:
+                    return b"v22.14.0\n"
+                raise FileNotFoundError(cmd[0])
+
+            import io, contextlib
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"PATH": path_env}), \
+                 mock.patch.object(subprocess, "check_output", side_effect=fake_check_output), \
+                 contextlib.redirect_stdout(buf):
+                rc = launch["main"](["--version"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().strip(), "v22.14.0")
+
     def test_configured_node_works_off_path_and_windows_wrappers_use_it(self):
         node = shutil.which("node")
         self.assertIsNotNone(node, "run the full test suite with Node 22+ on PATH")
@@ -216,12 +253,32 @@ class Fetcher(unittest.TestCase):
         ns = {"re": re}
         exec(FETCHER[FETCHER.index("def vt(v):"):FETCHER.index('cmd = args[0] if args else "box"')], ns)
         vt = ns["vt"]
-        ordered = ["v1.5.2", "v1.5.2-aide.1", "v1.5.2-aide.2", "v1.5.2-aide.9", "v1.5.2-aide.10", "v1.5.3", "v1.5.3-aide.1"]
+        ordered = [
+            "v1.5.2-alpha.1",
+            "v1.5.2-beta.1",
+            "v1.5.2-rc.1",
+            "v1.5.2-rc.1-aide.1",
+            "v1.5.2-rc.2",
+            "v1.5.2-rc.10",
+            "v1.5.2",
+            "v1.5.2-aide.1-rc.1",
+            "v1.5.2-aide.1-rc.2",
+            "v1.5.2-aide.1",
+            "v1.5.2-aide.2",
+            "v1.5.2-aide.9",
+            "v1.5.2-aide.10",
+            "v1.5.3-rc.1",
+            "v1.5.3-rc.2",
+            "v1.5.3",
+            "v1.5.3-aide.1",
+        ]
         for a, b in zip(ordered, ordered[1:]):
             self.assertLess(vt(a), vt(b), f"expected {a} < {b}: {vt(a)} vs {vt(b)}")
-        self.assertEqual(vt("v1.5.2"), (1, 5, 2, 0))
-        self.assertEqual(vt("v1.5.2-aide.2"), (1, 5, 2, 2))
+        self.assertLess(vt("v1.5.3-rc1"), vt("v1.5.3-rc2"))
+        self.assertLess(vt("v1.5.3-rc2"), vt("v1.5.3-rc10"))
+        self.assertEqual(vt("v1.5.2+build.99"), vt("v1.5.2"))
         self.assertGreater(vt("v1.5.3"), vt("v1.5.2-aide.9"))
+        self.assertGreater(vt("v1.5.3-rc.1"), vt("v1.5.2-aide.9"))
 
         # End-to-end box check: never downgrade v1.5.2-aide.2 to v1.5.2-aide.1, but do upgrade plain v1.5.2 to v1.5.2-aide.1
         pin = MANIFEST["version"]

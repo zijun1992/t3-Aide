@@ -26,8 +26,8 @@
    "path": "tools/t3node.py",
    "dest": "t3node.py",
    "kind": "tool",
-   "bytes": 3531,
-   "sha256": "3025ff1c79952a3e417919442f3d06d2cb7fddcfb35f23bb3ce73b907af8ad74",
+   "bytes": 4087,
+   "sha256": "8207b414f1a59b16339521d5b803f7878b5555c1593750b1703e18e5f6893589",
    "targets": [
     "macos",
     "linux",
@@ -62,14 +62,14 @@
     "windows",
     "box"
    ],
-   "purpose": "shared output redaction for t3ctl"
+   "purpose": "shared output redaction for t3ctl, t3listen, export.js and survey.js"
   },
   {
    "path": "tools/private-file.js",
    "dest": "private-file.js",
    "kind": "tool",
-   "bytes": 6513,
-   "sha256": "418413f84b3deca783d5f532787159403f9c0be2353ae9b6530413bbcaa82957",
+   "bytes": 8139,
+   "sha256": "34ecbc7ac632703e54eb5fd0d324874eae5b80063625f92ec7bdd6cf9be82cf3",
    "targets": [
     "macos",
     "linux",
@@ -82,8 +82,8 @@
    "path": "tools/t3ctl",
    "dest": "t3ctl",
    "kind": "tool",
-   "bytes": 88408,
-   "sha256": "76b82c5f87ad50376f7d423a649f57f1bb6ae1807f42d607435bce951996391d",
+   "bytes": 90527,
+   "sha256": "eb14a0da1a532e6c96a23c0e4dfc92de675e5d99274e09e1f2c239137a44573c",
    "targets": [
     "macos",
     "linux",
@@ -108,8 +108,8 @@
    "path": "tools/t3listen",
    "dest": "t3listen",
    "kind": "tool",
-   "bytes": 133954,
-   "sha256": "d924e0aa3fd9b295526016a398aa72af5e3c66feaf2e1b889ca74a4ffd0fd2b8",
+   "bytes": 142418,
+   "sha256": "7fc2b7a433638d45d29afe13a13f46fcc46c27648a61a4139c75bc68ac66d792",
    "targets": [
     "macos",
     "linux",
@@ -319,8 +319,8 @@
    "path": "skills/t3-install-tools/SKILL.md",
    "dest": "t3-install-tools/SKILL.md",
    "kind": "skill",
-   "bytes": 65786,
-   "sha256": "d67ee1a7a7eb76fe6e533ceb8afc98e871ab077f228f9403d1d804266e180f4c"
+   "bytes": 67041,
+   "sha256": "31048a0ddf27b6a7b2a75b753f1063f3bb467bb8decbed56ce793322fa3156c2"
   },
   {
    "path": "skills/t3-new-thread/SKILL.md",

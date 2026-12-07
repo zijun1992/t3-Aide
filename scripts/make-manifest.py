@@ -28,7 +28,7 @@ TOOLS = [  # repo path, installed path, targets, purpose
     ("tools/t3q.py", "t3q.py", ALL, "read-only T3 database queries"),
     ("tools/t3node.py", "t3node.py", ALL, "launch Node tools with the locally configured Node 22+ executable"),
     ("tools/thread-match.js", "thread-match.js", ALL, "shared thread lookup for t3ctl and t3listen"),
-    ("tools/redact.js", "redact.js", ALL, "shared output redaction for t3ctl"),
+    ("tools/redact.js", "redact.js", ALL, "shared output redaction for t3ctl, t3listen, export.js and survey.js"),
     ("tools/private-file.js", "private-file.js", ALL, "private atomic writes for t3ctl and t3listen state, logs, prompts and copies"),
     ("tools/t3ctl", "t3ctl", ALL, "T3 local API client and skills installer (Node 22+)"),
     ("tools/windows/t3ctl.cmd", "t3ctl.cmd", ["windows", "box"], "Windows wrapper for t3ctl"),
