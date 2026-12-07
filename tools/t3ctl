@@ -143,6 +143,13 @@ function modelSel(o, fallback, s) {
   const sel = { instanceId: inst, model };
   return o.effort ? withEffort(sel, o.effort, seen && seen.modelSelection.instanceId === inst ? seen.modelSelection.options : []) : sel;
 }
+const RUNTIME_MODES = ["approval-required", "auto-accept-edits", "auto", "full-access"];
+function runtimeMode(o) { // the safest mode is the default; full access must be asked for by name
+  const mode = o.runtime === undefined ? "approval-required" : String(o.runtime);
+  if (!RUNTIME_MODES.includes(mode)) throw new Error(`USAGE: --runtime must be ${RUNTIME_MODES.join(", ")}`);
+  if (mode === "full-access") console.error("note: full access lets this thread run commands without a per-command approval");
+  return mode;
+}
 const EFFORT_KEYS = { codex: "reasoningEffort", cursor: "reasoning_effort", opencode: "variant", muse: "reasoningEffort", grok: "reasoningEffort" };
 function withEffort(sel, effort, knownOptions = sel.options) {
   const known = (knownOptions || []).find((x) => x && /effort|variant/i.test(x.id));
@@ -623,7 +630,7 @@ const main = async () => {
     const p = await findProject(o.project); const s0 = await shell(); const sel = modelSel(o, p.defaultModelSelection || recentSel(s0, p.id) || recentSel(s0), s0);
     const title = o.title || prompt.slice(0, 60);
     const res = await rpc("orchestration.launchThread", { commandId: uuid(), creationSource: "web", projectId: p.id, title, generateTitle: !o.title,
-      modelSelection: sel, runtimeMode: o.runtime || "full-access", interactionMode: o.mode === "plan" ? "plan" : "default", workspaceStrategy: workspaceOf(o),
+      modelSelection: sel, runtimeMode: runtimeMode(o), interactionMode: o.mode === "plan" ? "plan" : "default", workspaceStrategy: workspaceOf(o),
       initialMessage: { messageId: uuid(), text: prompt, attachments: await uploadImages(o.attach) } });
     try { addStarted(res.threadId); } catch (e) { console.log(`note: couldn't record the new thread for auto-resume (${clean(e.message)}); fix with: t3ctl record --started ${res.threadId}`); }
     console.log(`thread ${res.threadId}  project=${clean(p.title)}  model=${JSON.stringify(sel)}`); DELIVERED = `thread ${res.threadId} was started`;
@@ -733,7 +740,7 @@ const main = async () => {
       else throw new Error("give --every 30m or --at HH:MM");
       const th = o.thread ? await findThread(o.thread) : null; if (th && th.projectId !== p.id) throw new Error("--thread is in a different project");
       const r = await rpc("scheduledTasks.upsert", { ...(o.id ? { id: String(o.id), requireExisting: true } : {}), commandId: uuid(), title: String(o.title), prompt: tprompt, enabled: !o.disabled, schedule, projectId: p.id, threadId: th ? th.id : null,
-        workspaceStrategy: workspaceOf(o), modelSelection: modelSel(o, p.defaultModelSelection || recentSel(s, p.id) || recentSel(s), s), runtimeMode: o.runtime || "full-access", interactionMode: o.mode === "plan" ? "plan" : "default", createdBy: "user", creationSource: "web" });
+        workspaceStrategy: workspaceOf(o), modelSelection: modelSel(o, p.defaultModelSelection || recentSel(s, p.id) || recentSel(s), s), runtimeMode: runtimeMode(o), interactionMode: o.mode === "plan" ? "plan" : "default", createdBy: "user", creationSource: "web" });
       const task = r.task || r; console.log(`saved task ${task.id || "?"}  "${clean(o.title)}"  enabled=${!o.disabled}  ${JSON.stringify(schedule)}`); return; }
     const r = { tasks: await listTasks() }; const s = await shell(); if (!r.tasks.length) console.log("no scheduled tasks");
     for (const k of r.tasks) { const p = s.projects.find((x) => x.id === k.projectId); const sc = k.schedule || {};

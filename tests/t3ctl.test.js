@@ -519,6 +519,26 @@ test("new and tasks --upsert: --worktree starts the thread in its own worktree; 
     assert.equal(sent.length, before);
   } finally { t3.close(); }
 });
+test("new and tasks --upsert default to approval-required; full access is explicit and validated", async () => {
+  const project = { id: "proj-runtime-1", title: "Runtime", workspaceRoot: "/work/runtime", defaultModelSelection: { instanceId: "codex", model: "gpt-6.1-sol" } };
+  const sent = [];
+  const t3 = await fakeT3({
+    shell: () => ({ projects: [project], threads: [] }),
+    onRpc: (tag, payload) => { sent.push({ tag, payload }); return tag === "orchestration.launchThread" ? { threadId: "thread-runtime-1" } : { task: { id: "task-runtime-1" } }; },
+  });
+  const modes = (tag) => sent.filter((x) => x.tag === tag).map((x) => x.payload.runtimeMode);
+  try {
+    let r = await t3.run("new", "--project", project.id, "--prompt", "hi"); assert.equal(r.code, 0, r.out);
+    r = await t3.run("new", "--project", project.id, "--prompt", "hi", "--runtime", "full-access"); assert.equal(r.code, 0, r.out); assert.match(r.out, /full access lets this thread/);
+    r = await t3.run("new", "--project", project.id, "--prompt", "hi", "--runtime", "auto"); assert.equal(r.code, 0, r.out);
+    assert.deepEqual(modes("orchestration.launchThread"), ["approval-required", "full-access", "auto"]);
+    const before = sent.length;
+    r = await t3.run("new", "--project", project.id, "--prompt", "hi", "--runtime", "god-mode");
+    assert.equal(r.code, 1, r.out); assert.match(r.out, /--runtime must be/); assert.equal(sent.length, before, "an invalid mode sends nothing");
+    r = await t3.run("tasks", "--upsert", "--project", project.id, "--title", "Nightly", "--prompt", "hi", "--every", "1h");
+    assert.equal(r.code, 0, r.out); assert.deepEqual(modes("scheduledTasks.upsert"), ["approval-required"]);
+  } finally { t3.close(); }
+});
 test("archive and unarchive: idle threads only, archived threads found through T3's archived list, nothing sent when already in that state", async () => {
   const idle = { id: "thread-arch-idle", title: "Done work", status: "idle", archivedAt: null };
   const busy = { id: "thread-arch-busy", title: "Still going", status: "running", activeRunId: "run-9", archivedAt: null };

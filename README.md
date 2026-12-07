@@ -202,7 +202,7 @@ Even a full-access thread can stop on "Allow running this command?" when a safet
 
 When you're around, each approval comes to you as a card with the reason it asks, and the agent accepts it only after your yes for that request. `t3ctl answer` backs this up. An accept without `--user-approved` is refused with `NEEDS_USER_APPROVAL`, and nothing is sent.
 
-Threads that `t3ctl new` and `t3ctl tasks --upsert` start run in full access unless you pass `--runtime`.
+Threads that `t3ctl new` and `t3ctl tasks --upsert` start in `approval-required` mode, so a command that needs permission can ask. Pass `--runtime full-access` only when you deliberately want unattended work; it lets the thread run commands without a per-command approval. The other T3 modes are `auto-accept-edits` and `auto`.
 
 ## Requirements
 

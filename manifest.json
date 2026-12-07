@@ -68,8 +68,8 @@
    "path": "tools/t3ctl",
    "dest": "t3ctl",
    "kind": "tool",
-   "bytes": 87001,
-   "sha256": "9facf08421a9acfdd56f56c6dfb874640352c37e9b506377d8dd45ee51824698",
+   "bytes": 87501,
+   "sha256": "ab47111e91c3383982558062221400a5363a39973f1894fd8d56e06d448132fd",
    "targets": [
     "macos",
     "linux",
