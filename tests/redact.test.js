@@ -78,7 +78,7 @@ test("matchOption: displayed labels are handles; pick numbers are positional; co
 
 test("t3ctl read, pending, queue, status and raw redact a fake thread and keep its ids", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-redact-"));
-  for (const f of ["t3ctl", "thread-match.js", "redact.js"]) fs.copyFileSync(path.join(__dirname, "..", "tools", f), path.join(tmp, f));
+  for (const f of ["t3ctl", "thread-match.js", "redact.js", "private-file.js"]) fs.copyFileSync(path.join(__dirname, "..", "tools", f), path.join(tmp, f));
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const thread = { id: "thread-secret-1", title: SECRET_TEXT, projectId: "project-1", status: "idle", updatedAt: "2026-01-01T00:00:00Z" };
   const projection = {
