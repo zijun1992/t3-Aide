@@ -10,13 +10,16 @@ step() { printf '%-28s' "$1"; }
 ok() { echo "${1:-ok}"; }
 bad() { echo "FAIL"; [ -n "${1:-}" ] && printf '%s\n' "$1" | sed 's/^/    /'; fail=1; }
 
+step "node version"
+r=$(node -e 'const m=+process.versions.node.split(".")[0]; if(!(m>=22)){console.error("NODE_TOO_OLD: checks require Node 22 or newer (found "+process.version+")"); process.exit(1)} console.log(process.version)' 2>&1) && ok "$r" || { bad "$r"; echo "CHECKS FAILED"; exit 1; }
+
 step "node --check"
 out=""; for f in tools/t3ctl tools/t3listen tools/thread-match.js tools/redact.js tools/private-file.js tools/export.js tools/survey.js; do r=$(node --check "$f" 2>&1) || out+="$f: $r"$'\n'; done
 [ -z "$out" ] && ok || bad "$out"
 
 step "python compile"
 r=$(python3 - <<'PY' 2>&1
-for f in ["tools/t3q.py", "tools/cleanup/scan.py", "tools/cleanup/make_report.py", "tools/report/report.py",
+for f in ["tools/t3q.py", "tools/t3node.py", "tools/cleanup/scan.py", "tools/cleanup/make_report.py", "tools/report/report.py",
           "scripts/make-manifest.py", "scripts/scan-private.py", "scripts/sync-skills"]:
     compile(open(f, encoding="utf-8").read(), f, "exec")  # syntax only, writes no .pyc
 PY

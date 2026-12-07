@@ -321,8 +321,8 @@ function watchSnap(t, p, now = Date.now()) {
   const reply = lastA ? String(lastA.text) : ""; const settled = isSettled(t);
   const state = t.activeRunId ? "running" : pend.length ? "waiting" : t.lastErrorClass === "usage_limit" ? "limit" : t.lastError ? "error" : t.hasActionableProposedPlan ? "plan-ready" : /\?\s*[*_`)]*\s*$/.test(reply) ? "asked-you" : "idle";
   const shown = clean(reply).replace(/\s+/g, " ");
-  return { id: t.id, title: t.title, state, settled, updatedAt: t.updatedAt, checkedAt: new Date(now).toISOString(),
-    pending: pend.map((r) => ({ id: r.requestId, kind: r.kind, answerable: r.answerable, ...(r.approval ? { prompt: clip(r.approval.prompt || r.approval.requestKind, 160), reason: r.approval.reason ? clip(r.approval.reason, 200) : null } : { question: ((r.questions || [])[0] || {}).question || "" }) })),
+  return { id: t.id, title: clean(t.title), state, settled, updatedAt: t.updatedAt, checkedAt: new Date(now).toISOString(),
+    pending: pend.map((r) => ({ id: r.requestId, kind: r.kind, answerable: r.answerable, ...(r.approval ? { prompt: clip(r.approval.prompt || r.approval.requestKind, 160), reason: r.approval.reason ? clip(r.approval.reason, 200) : null } : { question: clip(((r.questions || [])[0] || {}).question || "", 280) }) })),
     queued: runs.length, queueHeld: runs.some((r) => r.queueHeld), replyHash: reply ? crypto.createHash("sha256").update(reply).digest("hex").slice(0, 12) : null,
     reply: shown.length > 280 ? shown.slice(0, 280) : shown, resetAt: t.usageLimitResetAt || null,
     autoResume: !!(t.limitRecovery && t.limitRecovery.runId === t.latestRunId && t.limitRecovery.autoResume), error: t.lastError ? clip(t.lastError.message || "error", 200) : null };
@@ -742,7 +742,7 @@ const main = async () => {
     if (!r.matches.length) console.log("no matches"); for (const m of r.matches) { const t = all.find((x) => x.id === m.threadId); console.log(`${m.threadId}  ${t ? clean(t.title) : "?"}  [${m.source}${m.messageCreatedAt ? " " + localT(m.messageCreatedAt) : ""}]\n    ${clean(String(m.snippet)).replace(/\s+/g, " ")}`); } }
   else if (cmd === "tasks") {
     if (o.enable || o.disable) { const id = String(o.enable || o.disable); await rpc("scheduledTasks.setEnabled", { id, enabled: !!o.enable }); console.log(`${o.enable ? "enabled" : "disabled"} task ${id}`); return; }
-    if (o.run) { const r = await rpc("scheduledTasks.runNow", { id: String(o.run) }); console.log(`started task ${o.run}: ${JSON.stringify(r).slice(0, 300)}`); return; }
+    if (o.run) { const r = await rpc("scheduledTasks.runNow", { id: String(o.run) }); console.log(`started task ${o.run}: ${clip(JSON.stringify(cleanEvent(r)), 300)}`); return; }
     if (o.delete) { if (!o.yes) throw new Error("deleting a scheduled task can't be undone; add --yes"); await rpc("scheduledTasks.delete", { id: String(o.delete) }); console.log(`deleted task ${o.delete}`); return; }
     if (o.upsert) {
       const tprompt = promptOf(o); if (!o.title || !tprompt || !o.project) throw new Error("usage: tasks --upsert --project p --title t (--prompt x | --prompt-file f) (--every 30m | --at HH:MM [--days 1,2,3]) [--thread t] [--model m --effort e] [--worktree base-branch] [--disabled] [--id existing]");
@@ -758,10 +758,10 @@ const main = async () => {
     const r = { tasks: await listTasks() }; const s = await shell(); if (!r.tasks.length) console.log("no scheduled tasks");
     for (const k of r.tasks) { const p = s.projects.find((x) => x.id === k.projectId); const sc = k.schedule || {};
       const when = sc.type === "interval" ? `every ${Math.round(sc.everyMs / 6e4)}m` : sc.type === "fixed_time" ? `at ${sc.timeOfDay}${sc.weekdays ? " on " + sc.weekdays.map((d) => "Sun Mon Tue Wed Thu Fri Sat".split(" ")[d]).join(",") : " daily"}` : sc.type || "?";
-      console.log(`${k.id}  ${k.enabled ? "on " : "off"}  ${when}  ${p ? p.title : k.projectId}  ${clean(k.title)}${k.lastRunStatus ? "  last=" + k.lastRunStatus : ""}${k.nextRunAt ? "  next=" + localT(k.nextRunAt) : ""}`); } }
+      console.log(`${k.id}  ${k.enabled ? "on " : "off"}  ${when}  ${p ? clean(p.title) : k.projectId}  ${clean(k.title)}${k.lastRunStatus ? "  last=" + k.lastRunStatus : ""}${k.nextRunAt ? "  next=" + localT(k.nextRunAt) : ""}`); } }
   else if (cmd === "prs") { const p = await findProject(o.project); const st = String(o.state || "open"); if (!["all", "open", "closed", "merged"].includes(st)) throw new Error("--state is all|open|closed|merged");
     const r = await rpc("pullRequests.list", { state: st, projectId: p.id, limit: Math.min(500, +o.limit || 20) }); const rows = r.entries || [];
-    for (const er of r.errors || []) console.log(`error for ${er.projectTitle}: ${er.message}`);
+    for (const er of r.errors || []) console.log(`error for ${clean(er.projectTitle || "")}: ${clean(er.message || "")}`);
     if (!rows.length) console.log(`no ${st} PRs for ${clean(p.title)}`);
     for (const x of rows) console.log(`${x.repository}#${x.number}  ${x.state}${x.isDraft ? " draft" : ""}  checks=${x.checksState || "-"}  review=${x.reviewDecision || "-"}  ${x.mergeability}  ${x.headBranch}->${x.baseBranch}  ${clean(x.title)}`); }
   else if (cmd === "pr") {
@@ -783,7 +783,7 @@ const main = async () => {
     const kids = s.threads.filter((x) => x.lineage && x.lineage.parentThreadId === t.id);
     const act = (x) => (/running|starting|queued|waiting|failed/.test(x.status) ? 0 : 1); kids.sort((a, b) => act(a) - act(b) || b.updatedAt.localeCompare(a.updatedAt));
     console.log(`"${clean(t.title)}"  sub-task threads: ${kids.length}${kids.length > 15 && !o.all ? " (showing 15; --all for every one)" : ""}`); for (const k of o.all ? kids : kids.slice(0, 15)) console.log(`  ${k.id}  ${k.status}  ${clean(k.title)}`);
-    const subs = p.subagents || []; console.log(`  in-thread subagents: ${subs.length}`); for (const a of subs) console.log(`  ${a.id}  run=${a.runId}  ${a.status || ""}  ${a.origin || ""}/${a.driver || ""}  ${String(a.title || a.prompt || "").replace(/\s+/g, " ").slice(0, 80)}`); }
+    const subs = p.subagents || []; console.log(`  in-thread subagents: ${subs.length}`); for (const a of subs) console.log(`  ${a.id}  run=${a.runId}  ${a.status || ""}  ${a.origin || ""}/${a.driver || ""}  ${clean(String(a.title || a.prompt || "")).replace(/\s+/g, " ").slice(0, 80)}`); }
   else if (cmd === "subagent-stop") { const t = await findThread(o.thread); if (!o.subagent) throw new Error("--subagent <id> is required (list them with: t3ctl subtasks --thread t)");
     const a = oneById((await thread(t.id)).projection.subagents || [], o.subagent, "subagent", (id, s) => id.endsWith(s));
     await dispatch("subagent.stop", t.id, { runId: a.runId, subagentId: a.id }); console.log(`stopped subagent ${a.id} in "${clean(t.title)}"`); }

@@ -33,14 +33,35 @@ jobs:
         shell: bash
         run: |
           for f in tools/t3ctl tools/t3listen tools/thread-match.js tools/redact.js tools/private-file.js tools/export.js tools/survey.js; do node --check "$f"; done
+          python - <<'PY'
+          for f in ["tools/t3q.py", "tools/t3node.py", "tools/cleanup/scan.py", "tools/cleanup/make_report.py", "tools/report/report.py",
+                    "scripts/make-manifest.py", "scripts/scan-private.py", "scripts/sync-skills"]:
+              compile(open(f, encoding="utf-8").read(), f, "exec")
+          PY
       - name: Node tests
         shell: bash
         run: node --test tests/*.test.js
-      - name: Install and scan tests
+      - name: Python tests
         shell: bash
         run: |
           python tests/install_test.py
           python tests/scan_test.py
+          python tests/t3q_test.py
+      - name: Windows wrapper line endings
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib, sys
+          bad = [str(p) for p in sorted(pathlib.Path("tools/windows").glob("*.cmd"))
+                 if (d := p.read_bytes()).count(b"\n") != d.count(b"\r\n")]
+          if bad:
+              sys.exit("CRLF_REQUIRED: " + ", ".join(bad))
+          PY
+      - name: Public safety scan
+        shell: bash
+        env:
+          T3TOTS_NO_PRIVATE_WORDS: "1"
+        run: git ls-files -z | xargs -0 python scripts/scan-private.py --require-words
       - name: Manifest matches the files
         shell: bash
         run: python scripts/make-manifest.py --check

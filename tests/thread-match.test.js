@@ -1,4 +1,5 @@
 // Shared thread lookup used by t3ctl and t3listen. Run: node --test tests/thread-match.test.js
+require("./node-version");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("path");

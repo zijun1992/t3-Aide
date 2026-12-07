@@ -17,11 +17,48 @@ function rename(tmp, file) {
   }
 }
 
+function winPrincipal(env = process.env) {
+  const user = String(env.USERNAME || "").trim();
+  const domain = String(env.USERDOMAIN || "").trim();
+  return domain && user ? `${domain}\\${user}` : user;
+}
+
+function pidGone(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  try { process.kill(pid, 0); return false; } catch (e) { return !!(e && e.code === "ESRCH"); }
+}
+
+function cleanOrphanDirs(dir, isGone = pidGone) {
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return 0; }
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  let removed = 0;
+  for (const e of entries) {
+    const m = /^\.t3tots-private-(\d+)$/.exec(e.name);
+    if (!m) continue;
+    if (!isGone(Number(m[1]))) continue;
+    const full = path.join(dir, e.name);
+    try {
+      const st = fs.lstatSync(full);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      if (process.platform !== "win32" && uid !== null && st.uid !== uid) continue;
+      fs.rmSync(full, { recursive: true, force: true });
+      removed++;
+    } catch {}
+  }
+  return removed;
+}
+
 function lockDown(dir, mode = 0o600) {
   if (process.platform !== "win32") { fs.chmodSync(dir, mode); return; }
+  const principal = winPrincipal();
+  if (!principal) throw new Error("couldn't restrict generated file permissions (icacls): USERNAME is not set");
+  let isDir = false;
+  try { isDir = fs.lstatSync(dir).isDirectory(); } catch {}
+  const grant = isDir ? `${principal}:(OI)(CI)F` : `${principal}:F`;
   try {
-    cp.execFileSync("icacls", [dir, "/reset"], { stdio: "ignore" }); // drop explicit ACEs for other principals too
-    cp.execFileSync("icacls", [dir, "/inheritance:r", "/grant:r", `${process.env.USERNAME}:F`], { stdio: "ignore" });
+    cp.execFileSync("icacls", [dir, "/reset"], { stdio: "ignore", windowsHide: true }); // drop explicit ACEs for other principals too
+    cp.execFileSync("icacls", [dir, "/inheritance:r", "/grant:r", grant], { stdio: "ignore", windowsHide: true });
   } catch (e) { throw new Error(`couldn't restrict generated file permissions (icacls): ${e.message}`); }
 }
 
@@ -29,6 +66,7 @@ function ensurePrivateDir(dir) {
   // A per-process staging folder avoids deleting a .part file another t3ctl/t3listen process is still writing.
   const sub = path.join(dir, `.t3tots-private-${process.pid}`);
   if (privateDirs.has(sub)) return sub;
+  cleanOrphanDirs(dir);
   const uid = typeof process.getuid === "function" ? process.getuid() : null;
   const ownedByUs = (s) => uid === null || s.uid === uid;
   let st;
@@ -100,4 +138,4 @@ function copyPrivate(src, dst, mode = 0o600) {
   return dst;
 }
 
-module.exports = { writePrivate, appendPrivate, copyPrivate, lockDown };
+module.exports = { writePrivate, appendPrivate, copyPrivate, lockDown, winPrincipal, pidGone, cleanOrphanDirs };

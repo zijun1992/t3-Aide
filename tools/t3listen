@@ -14,6 +14,10 @@ const { writePrivate, appendPrivate } = (() => { try { return require("./private
   if (e.code !== "MODULE_NOT_FOUND") throw e;
   console.error("TOOLS_INCOMPLETE: private-file.js must be next to t3listen. Reinstall the tools (t3-install-tools)."); process.exit(1);
 } })();
+const { RED, clean, cleanEvent, redact: redactText } = (() => { try { return require("./redact"); } catch (e) {
+  if (e.code !== "MODULE_NOT_FOUND") throw e;
+  console.error("TOOLS_INCOMPLETE: redact.js must be next to t3listen. Reinstall the tools (t3-install-tools)."); process.exit(1);
+} })();
 const HOME = os.homedir(), DIR = __dirname, CONF = path.join(DIR, "listen.json"), HERE = path.join(DIR, "answered-here.json"), STATE = path.join(DIR, "listen-state.json"), LOG = path.join(DIR, "listen.log"), PID = path.join(DIR, "listen.pid");
 const LABEL = process.env.T3LISTEN_LABEL || "com.t3tots.listen", TASK = process.env.T3LISTEN_LABEL || "T3 Tots listener";
 const argv = process.argv.slice(2), cmd = argv[0] && !argv[0].startsWith("--") ? argv[0] : "run", flag = (f) => argv.includes(f);
@@ -47,6 +51,23 @@ if (require.main === module) {
   process.on("unhandledRejection", () => fatal("unhandled rejection"));
 }
 const die = (code, msg) => { console.error(`${code}: ${msg}`); process.exit(1); };
+const listenCmd = (sub, platform = process.platform, dir = DIR) =>
+  platform === "win32"
+    ? `py -3 "${path.win32.join(dir, "t3node.py")}" t3listen ${sub}`
+    : `python3 "${path.posix.join(dir, "t3node.py")}" t3listen ${sub}`;
+const NODE22_CMDS = new Set(["run", "setup", "test", "preview-finish", "install", "bots", "bot", "subscribe", "unsubscribe"]);
+function nodeVersionError(version = process.versions.node, hasWebSocket = typeof WebSocket !== "undefined", hasFetch = typeof fetch !== "undefined", sub = cmd, platform = process.platform, dir = DIR) {
+  const cleanVer = String(version || "").replace(/^v/, "");
+  const major = Number(cleanVer.split(".")[0]);
+  if (!(major >= 22) || !hasWebSocket || !hasFetch) {
+    return `t3listen needs Node 22 or newer (found v${cleanVer || "?"}). Run via: ${listenCmd(sub || "run", platform, dir)}`;
+  }
+  return null;
+}
+function requireNode22(sub = cmd) {
+  const msg = nodeVersionError(process.versions.node, typeof WebSocket !== "undefined", typeof fetch !== "undefined", sub);
+  if (msg) die("NODE_TOO_OLD", msg);
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const readJSON = (f, d) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return d; } };
 function fetchWithTimeout(url, options, send = fetch, defaultMs = 20000) {
@@ -177,7 +198,7 @@ function watchdogTimeout(minutes, env = process.env) {
 function loadConfig() {
   const c = readJSON(CONF, null);
   if (!c) { if (DRY) return { machine: os.hostname().replace(/\.local$/, ""), approvals: flag("--approvals"), skipStaleMinutes: staleMinutes(optv("--skip-stale")), watchdogMs: watchdogTimeout(), filters: null, routing: compileRouting({}), ...reliability({}), ...presenceSettings({}) };
-    die("NO_LISTEN_CONFIG", `no listen.json next to t3listen. Create it with: node "${path.join(DIR, "t3listen")}" setup  (or use --dry-run)`); }
+    die("NO_LISTEN_CONFIG", `no listen.json next to t3listen. Create it with: ${listenCmd("setup")}  (or use --dry-run)`); }
   if (!DRY && !/^https:\/\//.test(c.url || "") && !/^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(c.url || "")) die("BAD_LISTEN_CONFIG", "listen.json url must start with https:// (http only for localhost)");
   return { url: c.url, headers: c.headers || {}, machine: c.machine || os.hostname().replace(/\.local$/, ""), approvals: c.approvals === true || flag("--approvals"),
     skipStaleMinutes: staleMinutes(c.skipStaleMinutes), watchdogMs: watchdogTimeout(c.watchdogMinutes), filters: configFilters(c.filters), routing: configRouting(c), ...reliability(c), ...configPresence(c) };
@@ -201,7 +222,7 @@ async function setup() {
   const { url, headers } = await readHook("T3 Tots listener setup");
   const old = readJSON(CONF, {}), c = { ...old, url, headers, machine: optv("--machine") || old.machine || os.hostname().replace(/\.local$/, ""), approvals: old.approvals === true, skipStaleMinutes: old.skipStaleMinutes ?? 1440 };
   saveConf(c);
-  console.log(`saved listen.json (url set, ${Object.keys(headers).length} header(s), machine "${c.machine}", approvals ${c.approvals ? "on" : "off"}). Test it with: node "${path.join(DIR, "t3listen")}" test`);
+  console.log(`saved listen.json (url set, ${Object.keys(headers).length} header(s), machine "${c.machine}", approvals ${c.approvals ? "on" : "off"}). Test it with: ${listenCmd("test")}`);
 }
 
 // ---------- T3 connection (same discovery as t3ctl) ----------
@@ -248,17 +269,6 @@ async function threadSnap(ep, id) {
 // ---------- request details (same shape as `t3ctl pending --json`) ----------
 const SKIP_KINDS = new Set(["dynamic_tool_call", "auth_refresh"]);
 // short context for the chat: the thread's last assistant text before the question (else the last user prompt), redacted and trimmed
-// SECRET_KEYS: word for word the same as scripts/scan-private.py (tests/install_test.py checks)
-const SECRET_KEYS = String.raw`sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|(?:sk|rk)_[a-z]+_[A-Za-z0-9_]{16,}|whsec_[A-Za-z0-9+/=_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{30,}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY-----|https://hooks\.slack\.com/services/[A-Za-z0-9/]+|https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[\w-]+`;
-const RED = new RegExp(`(${SECRET_KEYS}|eyJ[A-Za-z0-9_-]{15,}\\.[A-Za-z0-9_.-]+|\\b(?:(?:api|secret|access|private|client)[_-]?(?:key|secret)s?|tokens?|secrets?|passwds?|passwords?)["']?\\s*[:=]\\s*(?:"(?:[^"\\\\\\n]|\\\\.){4,}"|'(?:[^'\\\\\\n]|\\\\.){4,}'|\\S{6,})|\\bauthorization\\s*[:=]\\s*(?:(?:bearer|basic|token)\\s+)?[A-Za-z0-9._~+/=-]{12,}|\\bbearer\\s+[A-Za-z0-9._~+/=-]{16,})`, "gi");
-const clean = (t) => { t = String(t).replace(RED, "[redacted]"); return HOME && HOME.length > 1 ? t.split(HOME).join("~") : t; };
-// every text field of an event (questions, option labels, approval prompt, title, answers, errors) is redacted before it is sent, logged or previewed; ids are kept
-function cleanEvent(v, k = "") {
-  if (typeof v === "string") return /(^id$|Id$)/.test(k) ? v : clean(v);
-  if (Array.isArray(v)) return v.map((x) => cleanEvent(x, k));
-  if (v && typeof v === "object") { for (const key of Object.keys(v)) v[key] = cleanEvent(v[key], key); return v; }
-  return v;
-}
 const trim = (t, n) => { t = clean(t).replace(/\s+/g, " ").trim(); return t.length > n ? t.slice(0, n - 1).trimEnd() + "…" : t; };
 function contextOf(p, it) {
   const items = p.turnItems || [], end = it ? items.indexOf(it) : items.length; let user = null;
@@ -303,11 +313,11 @@ function rateLimitPause(status, body = "", retryAfter = null, now = Date.now()) 
   return Number.isFinite(asked) ? Math.min(Math.max(asked, 60000), 864e5) : RATE_LIMIT_PAUSE_MS;
 }
 const RETRYABLE = (st, body = "") => st === 408 || st === 429 || st >= 500 || /rate.?limit|too many|try again/i.test(body); // some webhook hosts send rate limits as 400
-function redact(s) { // never let the webhook URL or header values reach the log
+function redact(s) { // never let the webhook URL, header values or embedded secrets reach the log
   s = String(s || ""); const hooks = C ? [C, ...Object.values((C.routing && C.routing.bots) || {})] : [];
   const secrets = hooks.flatMap((h) => [h.url, ...Object.values(h.headers || {}).flatMap((v) => [v, ...String(v).split(/\s+/)])]).filter((v) => v && String(v).length > 7);
   for (const v of secrets.sort((a, b) => String(b).length - String(a).length)) s = s.split(String(v)).join("[redacted]");
-  return s.replace(/\s+/g, " ").trim().slice(0, 500);
+  return redactText(s).replace(/\s+/g, " ").trim().slice(0, 500);
 }
 // The shell stream has no client-focus signal, so ask the OS which app is in front and how long input has been idle.
 // Neither probe needs extra permissions or reads window titles or thread text. Linux has no probe: X11 and Wayland desktops share no way to ask.
@@ -969,17 +979,39 @@ async function quitSilent(last) {
 }
 
 function watchConnection(ms) {
-  let activity = performance.now();
+  let activity = performance.now(), paused = false, timer = null;
+  const arm = (delay) => {
+    clearTimeout(timer);
+    timer = setTimeout(check, delay);
+    timer.unref();
+  };
   const check = () => {
+    timer = null;
+    if (paused) return;
     const remaining = ms - (performance.now() - activity);
     if (remaining <= 0) {
       log(`T3_NO_ACTIVITY: no working T3 connection or received message for ${ms} ms; exiting so the service can restart`);
       process.exit(1);
     }
-    setTimeout(check, Math.ceil(remaining)).unref();
+    arm(Math.ceil(remaining));
   };
-  setTimeout(check, ms).unref();
-  return () => { activity = performance.now(); };
+  arm(ms);
+  const note = () => {
+    activity = performance.now();
+    if (!paused && !timer) arm(ms);
+  };
+  note.pause = () => {
+    paused = true;
+    clearTimeout(timer);
+    timer = null;
+  };
+  note.resume = () => {
+    if (!paused) return;
+    paused = false;
+    activity = performance.now();
+    arm(ms);
+  };
+  return note;
 }
 
 function connect(ep, noteActivity) {
@@ -1007,7 +1039,13 @@ function connect(ep, noteActivity) {
         for (const v of m.values || []) work(() => onItem(ep, v, first && v.kind === "snapshot" && (first = false, true), { ws, gen }));
       }
     };
-    ws.onerror = () => {}; ws.onclose = () => { closed = true; listening = false; if (liveGen === gen) liveGen++; clearInterval(hb); busy.then(() => resolve(!first)); };
+    const done = () => {
+      if (closed) return;
+      closed = true; listening = false; if (liveGen === gen) liveGen++; clearInterval(hb);
+      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+      busy.then(() => resolve(!first));
+    };
+    ws.onerror = () => { if (ws.readyState === 0) done(); }; ws.onclose = done;
   });
 }
 // Catch-up after a restart or reconnect can take minutes on a large T3 (one read per thread that changed). It runs beside the
@@ -1057,7 +1095,8 @@ async function onItem(ep, v, full, ctx = {}) {
 }
 
 async function run() {
-  C = loadConfig(); if (+process.versions.node.split(".")[0] < 22 || typeof WebSocket === "undefined") die("NODE_TOO_OLD", `t3listen needs Node 22 or newer (found ${process.version})`);
+  requireNode22("run");
+  C = loadConfig();
   if (!DRY) {
     const other = +(fs.existsSync(PID) && fs.readFileSync(PID, "utf8")); if (other && other !== process.pid && pidIsListener(other)) die("ALREADY_RUNNING", `another t3listen is running (pid ${other})`);
     fs.writeFileSync(PID, String(process.pid)); process.on("exit", () => { try { if (+fs.readFileSync(PID, "utf8") === process.pid) fs.unlinkSync(PID); } catch {} });
@@ -1075,16 +1114,17 @@ async function run() {
   if (C.filters && C.filters.ignored.length) log(`listen.json: ${C.filters.ignored.join(", ")} ${C.filters.ignored.length > 1 ? "are not settings" : "is not a setting"} this listener knows; ignored`);
   if (!DRY && S.starts.length > MAX_STARTS_PER_HOUR) reportUnhealthy("restarts", `it started ${S.starts.length} times in the last hour; listen.log there says why`).catch((err) => log("error:", err.message));
   if (ONCE) { const t0 = Date.now(), limit = (+(optv("--timeout")) || 600) * 1000; setInterval(() => { if (delivered > 0) process.exit(0); if (Date.now() - t0 > limit) { log("--once: nothing happened before the timeout"); process.exit(2); } }, 500); }
-  const noteActivity = ONCE ? () => {} : watchConnection(C.watchdogMs);
+  const noteActivity = ONCE ? Object.assign(() => {}, { pause() {}, resume() {} }) : watchConnection(C.watchdogMs);
   let delay = 2000, warned = "";
   for (;;) {
     const ep = endpoint();
-    if (!ep) { if (warned !== "nort") log("T3 Code isn't running here; waiting for it"); warned = "nort"; await sleep(30000); continue; }
+    if (!ep) { noteActivity.pause(); if (warned !== "nort") log("T3 Code isn't running here; waiting for it"); warned = "nort"; await sleep(30000); continue; }
     if (!ep.token) die("NO_TOKEN", "no `token` file next to t3listen. Ask T3 Tots to issue one first.");
+    noteActivity.resume();
     const ok = await connect(ep, noteActivity);
     if (ok) { delay = 2000; warned = ""; }
     else {
-      try { const r = await fetchWithTimeout(`${ep.base}/api/orchestration/threads/t3listen-auth-check`, { headers: ep.H }, fetch, 5000); if (r.status === 401 || r.status === 403) { if (warned !== "tok") log("TOKEN_REJECTED: the T3 Tots token expired or was revoked; ask T3 Tots to reissue it"); warned = "tok"; delay = 300000; } }
+      try { const r = await fetchWithTimeout(`${ep.base}/api/orchestration/threads/t3listen-auth-check`, { headers: ep.H }, fetch, 5000); if (r.status === 401 || r.status === 403) { noteActivity.pause(); if (warned !== "tok") log("TOKEN_REJECTED: the T3 Tots token expired or was revoked; ask T3 Tots to reissue it"); warned = "tok"; delay = 300000; } }
       catch { if (warned !== "down") log(`can't reach T3 at ${ep.base}; retrying`); warned = "down"; }
     }
     await sleep(delay); delay = Math.min(delay * 2, 60000);
@@ -1092,7 +1132,7 @@ async function run() {
 }
 
 // ---------- login autostart ----------
-const sh = (c, a, o = {}) => cp.execFileSync(c, a, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...o });
+const sh = (c, a, o = {}) => cp.execFileSync(c, a, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...o });
 const tryRun = (c, a) => { try { return { ok: true, out: sh(c, a) }; } catch (e) { return { ok: false, out: String(e.stdout || "") + String(e.stderr || e.message) }; } };
 const SELF = path.join(DIR, "t3listen"), extra = argv.filter((a) => a === "--dry-run" || a === "--approvals");
 const xml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -1150,7 +1190,8 @@ function installArgs(self = SELF, extraArgs = extra, env = process.env) {
   if (env.T3_ALLOW_REMOTE === "1" && !args.includes("--allow-remote")) args.push("--allow-remote");
   return args;
 }
-const RESTART_MIN_MS = 5000, RESTART_MAX_MS = 300000, RESTART_RESET_MS = 600000;
+// Keep RESTART_RESET_MS strictly longer than the default 10-minute watchdog so repeated watchdog exits back off instead of resetting to 5s.
+const RESTART_MIN_MS = 5000, RESTART_MAX_MS = 300000, RESTART_RESET_MS = 900000;
 function restartDelay(previous, uptime) {
   return uptime >= RESTART_RESET_MS ? RESTART_MIN_MS : Math.min(RESTART_MAX_MS, Math.max(RESTART_MIN_MS, previous * 2));
 }
@@ -1261,14 +1302,15 @@ function windowsStartupScript(lnk, dir, systemRoot = process.env.SystemRoot || "
   return `$ErrorActionPreference='Stop'; $w=New-Object -ComObject WScript.Shell; $l=$w.CreateShortcut(${psq(lnk)}); $l.TargetPath=${psq(wscript)}; $l.Arguments=${psq(args)}; $l.WorkingDirectory=${psq(dir)}; $l.WindowStyle=1; $l.Save(); Start-Process -FilePath $l.TargetPath -ArgumentList $l.Arguments -WorkingDirectory ${psq(dir)}`;
 }
 function install() {
-  if (!fs.existsSync(CONF) && !extra.includes("--dry-run")) die("NO_LISTEN_CONFIG", `run setup first: node "${SELF}" setup`);
+  requireNode22("install");
+  if (!fs.existsSync(CONF) && !extra.includes("--dry-run")) die("NO_LISTEN_CONFIG", `run setup first: ${listenCmd("setup")}`);
   const node = stableNode(process.execPath), args = installArgs();
   if (process.platform === "darwin") {
     const env = Object.entries(autostartEnv()).map(([k, v]) => `<key>${k}</key><string>${xml(v)}</string>`).join("");
     const plist = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n<key>Label</key><string>${LABEL}</string>\n<key>ProgramArguments</key><array>${[node, ...args].map((a) => `<string>${xml(a)}</string>`).join("")}</array>\n<key>WorkingDirectory</key><string>${xml(DIR)}</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>ThrottleInterval</key><integer>30</integer>\n<key>ProcessType</key><string>Background</string>\n<key>StandardErrorPath</key><string>${xml(path.join(DIR, "listen.err.log"))}</string>\n${env ? `<key>EnvironmentVariables</key><dict>${env}</dict>\n` : ""}</dict></plist>\n`;
     fs.mkdirSync(path.dirname(plistPath()), { recursive: true }); fs.writeFileSync(plistPath(), plist);
     const dom = `gui/${process.getuid()}`; tryRun("launchctl", ["bootout", `${dom}/${LABEL}`]);
-    let r = tryRun("launchctl", ["bootstrap", dom, plistPath()]); if (!r.ok) { cp.spawnSync("sleep", ["1"]); r = tryRun("launchctl", ["bootstrap", dom, plistPath()]); }
+    let r = tryRun("launchctl", ["bootstrap", dom, plistPath()]); if (!r.ok) { cp.spawnSync("sleep", ["1"], { windowsHide: true }); r = tryRun("launchctl", ["bootstrap", dom, plistPath()]); }
     if (!r.ok) die("INSTALL_FAILED", r.out.trim());
     installedLine(`installed: LaunchAgent ${plistPath()} (starts at login, restarts if it crashes; log ${LOG})`);
   } else if (process.platform === "win32") {
@@ -1379,7 +1421,7 @@ function botText(name, b) {
 const botLines = (c) => [botText("main", c.main || {}), ...Object.entries(c.bots || {}).map(([n, b]) => botText(n, b))];
 function saveBots(c) { try { compileRouting(c); } catch (err) { die("BAD_LISTEN_CONFIG", err.message); } saveConf(c); console.log(botLines(c).join("\n"));
   if (!c.approvals && [c.main || {}, ...Object.values(c.bots || {})].some((b) => [].concat(b.only || []).some((r) => (r.events || []).includes("approvals")))) console.log('Note: approvals are sent only when they are turned on ("approvals": true in listen.json, or install --approvals).'); console.log("A running listener picks this up within a few seconds."); }
-const confOrDie = () => { const c = readJSON(CONF, null); if (!c) die("NO_LISTEN_CONFIG", `run setup first: node "${path.join(DIR, "t3listen")}" setup`); return c; };
+const confOrDie = () => { const c = readJSON(CONF, null); if (!c) die("NO_LISTEN_CONFIG", `run setup first: ${listenCmd("setup")}`); return c; };
 async function botsCmd() { console.log(botLines(confOrDie()).join("\n")); }
 async function botCmd() { // bot add <name> [--project p]... [--events a,b] (URL and key on stdin) | bot remove <name>
   const sub = argv[1], name = argv[2], c = confOrDie(); c.bots = c.bots || {};
@@ -1463,5 +1505,6 @@ t3listen bot add <name> [--project p]... [--events a,b] [--everything] [--replac
 t3listen subscribe|unsubscribe <bot|main> [--project p]... [--events a,b]   change what a bot gets; events: questions, approvals, finished, cancelled, failed
 t3listen preview-finish --thread id|title   print the run-end event for a thread's latest ended run (sends nothing)
 t3listen install [--approvals] | uninstall | status   start at login (macOS LaunchAgent, Windows logon task, Linux systemd --user). T3_ALLOW_REMOTE=1 at install time is saved as --allow-remote`;
-if (require.main !== module) module.exports = { superviseLoop, windowsLauncherPath, windowsLauncherScript, windowsStartupScript, windowsTaskScript, watchdogTimeout, fetchWithTimeout, skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, staleClosing, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
-else ({ run: flag("--supervise") ? supervise : run, setup, test, bots: botsCmd, bot: botCmd, subscribe: () => subscribeCmd(false), unsubscribe: () => subscribeCmd(true), "preview-finish": previewFinish, install: async () => install(), uninstall: async () => uninstall(), status: async () => status() }[cmd] || (async () => console.log(USAGE)))().catch((e) => { console.error("error:", e.message); process.exit(1); });
+const HANDLERS = { run: flag("--supervise") ? supervise : run, setup, test, bots: botsCmd, bot: botCmd, subscribe: () => subscribeCmd(false), unsubscribe: () => subscribeCmd(true), "preview-finish": previewFinish, install: async () => install(), uninstall: async () => uninstall(), status: async () => status() };
+if (require.main !== module) module.exports = { superviseLoop, RESTART_RESET_MS, watchConnection, nodeVersionError, listenCmd, NODE22_CMDS, windowsLauncherPath, windowsLauncherScript, windowsStartupScript, windowsTaskScript, watchdogTimeout, fetchWithTimeout, skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, staleClosing, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
+else (async () => { if (NODE22_CMDS.has(cmd)) requireNode22(cmd); return (HANDLERS[cmd] || (async () => console.log(USAGE)))(); })().catch((e) => { console.error("error:", e.message); process.exit(1); });

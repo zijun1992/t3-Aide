@@ -212,6 +212,75 @@ class Fetcher(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(os.access(self.tmp / "lin" / "t3ctl", os.X_OK)); self.assertTrue((self.tmp / "lin" / "manifest.json").is_file())
 
+    def test_version_ordering_and_no_aide_downgrade(self):
+        ns = {"re": re}
+        exec(FETCHER[FETCHER.index("def vt(v):"):FETCHER.index('cmd = args[0] if args else "box"')], ns)
+        vt = ns["vt"]
+        ordered = ["v1.5.2", "v1.5.2-aide.1", "v1.5.2-aide.2", "v1.5.2-aide.9", "v1.5.2-aide.10", "v1.5.3", "v1.5.3-aide.1"]
+        for a, b in zip(ordered, ordered[1:]):
+            self.assertLess(vt(a), vt(b), f"expected {a} < {b}: {vt(a)} vs {vt(b)}")
+        self.assertEqual(vt("v1.5.2"), (1, 5, 2, 0))
+        self.assertEqual(vt("v1.5.2-aide.2"), (1, 5, 2, 2))
+        self.assertGreater(vt("v1.5.3"), vt("v1.5.2-aide.9"))
+
+        # End-to-end box check: never downgrade v1.5.2-aide.2 to v1.5.2-aide.1, but do upgrade plain v1.5.2 to v1.5.2-aide.1
+        pin = MANIFEST["version"]
+        m = re.match(r"^v(\d+\.\d+\.\d+)(?:-aide\.(\d+))?$", pin)
+        self.assertIsNotNone(m, pin)
+        base, rev = m.group(1), int(m.group(2) or 0)
+        newer = f"v{base}-aide.{rev + 1}"
+        self.dst.mkdir(parents=True, exist_ok=True)
+        (self.dst / "VERSION").write_text(newer + "\n")
+        (self.dst / "t3ctl").write_text("newer aide tools\n")
+        r = run(self.f, "box", "--from", str(ROOT), dst=self.dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("newer than this script's pin", r.stdout)
+        self.assertEqual((self.dst / "VERSION").read_text().strip(), newer)
+        self.assertEqual((self.dst / "t3ctl").read_text(), "newer aide tools\n")
+        if rev > 0:
+            (self.dst / "VERSION").write_text(f"v{base}\n")
+            r = run(self.f, "box", "--from", str(ROOT), dst=self.dst)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("files verified", r.stdout)
+            self.assertEqual((self.dst / "VERSION").read_text().strip(), pin)
+
+    def test_windows_emit_tolerates_configure_failure(self):
+        run(self.f, "box", "--from", str(ROOT), dst=self.dst)
+        win = run(self.f, "emit", "windows", "~\\t3-tots", dst=self.dst).stdout
+        self.assertIn("$ErrorActionPreference = 'Continue'", win)
+        self.assertIn("note: t3node.py --configure", win)
+        self.assertIn("$global:LASTEXITCODE = 0", win)
+        if os.name != "nt" or not shutil.which("powershell.exe"):
+            return
+        import functools, http.server, threading
+        class QuietHandler(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *a): pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(QuietHandler, directory=str(ROOT)))
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            target = self.tmp / "win-install"
+            ps_cmd = run(self.f, "emit", "windows", str(target), dst=self.dst,
+                         env={"T3TOTS_RAW_BASE": f"http://127.0.0.1:{srv.server_address[1]}/"}).stdout
+            py_dirs = [str(pathlib.Path(sys.executable).parent)]
+            py_launcher = shutil.which("py")
+            if py_launcher:
+                py_dirs.append(str(pathlib.Path(py_launcher).parent))
+            py_dirs.append(str(pathlib.Path(os.environ["SystemRoot"]) / "System32"))
+            py_dirs.append(str(pathlib.Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0"))
+            env = {**os.environ, "PATH": os.pathsep.join(py_dirs)}
+            r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                               capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("NODE_TOO_OLD", r.stdout)
+            self.assertIn("note: t3node.py --configure exited", r.stdout)
+            self.assertIn("files verified", r.stdout)
+            self.assertEqual((target / "VERSION").read_text().strip(), MANIFEST["version"])
+            self.assertTrue((target / "t3ctl.cmd").is_file())
+            self.assertFalse((target / "node-path").exists())
+        finally:
+            srv.shutdown(); srv.server_close()
+
 
 class SyncSkills(unittest.TestCase):
     def setUp(self):
@@ -328,9 +397,12 @@ class ScanPrivate(unittest.TestCase):
         r = self.run_scan(); self.assertEqual(r.returncode, 0); self.assertIn("warning:", r.stdout)  # plain scans only warn
 
     def test_tools_redact_with_the_same_secret_patterns(self):
-        for f in ("tools/t3listen", "tools/redact.js", "tools/export.js", "tools/survey.js"):
-            m = re.search(r"const SECRET_KEYS = String\.raw`([^`]*)`;", (ROOT / f).read_text())
-            self.assertTrue(m, f); self.assertEqual(m.group(1), self.m.SECRET_KEYS, f)
+        m = re.search(r"const SECRET_KEYS = String\.raw`([^`]*)`;", (ROOT / "tools/redact.js").read_text(encoding="utf-8"))
+        self.assertTrue(m, "tools/redact.js"); self.assertEqual(m.group(1), self.m.SECRET_KEYS, "tools/redact.js")
+        for f in ("tools/t3ctl", "tools/t3listen", "tools/export.js", "tools/survey.js"):
+            src = (ROOT / f).read_text(encoding="utf-8")
+            self.assertRegex(src, r'require\(["\']\./redact["\']\)', f"{f} must use shared tools/redact.js")
+            self.assertNotIn("const SECRET_KEYS", src, f"{f} should not duplicate SECRET_KEYS")
         m = re.search(r'^SECRET_KEYS = r"(.*)"$', (ROOT / "tools/t3q.py").read_text(encoding="utf-8"), re.M)
         self.assertTrue(m, "tools/t3q.py"); self.assertEqual(m.group(1), self.m.SECRET_KEYS, "tools/t3q.py")
 
@@ -340,6 +412,12 @@ class ScanPrivate(unittest.TestCase):
         out = ns["flat"]("key sk-ant-api03-" + "abcdefghijklmnopqrstuvwxyz012345" + " then ghp_" + "abcdefghijklmnopqrstuvwxyz0123" + " then Bearer " + "abcdefghijklmnop1234" + " done", 400)
         self.assertEqual(out, "key [redacted] then [redacted] then [redacted] done")
         self.assertEqual(ns["flat"]("nothing secret here, just words", 400), "nothing secret here, just words")
+        pem = "-----BEGIN " + "PRIVATE KEY-----\nMIIE" + "A" * 40 + "\n-----END " + "PRIVATE KEY-----"
+        self.assertEqual(ns["flat"](f"before {pem} after", 400), "before [redacted] after")
+        for sample, bad in (("DATABASE_PASSWORD=" + "hunter2secret", "hunter2secret"), ("MY_API_KEY=" + "abcdefghijklmnop", "abcdefghijklmnop"),
+                            ("postgres://alice:" + "s3cretpass@db/app", "s3cretpass")):
+            red = ns["flat"](sample, 400)
+            self.assertNotIn(bad, red, sample); self.assertIn("[redacted]", red, sample)
         import io, contextlib
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):  # titles, git remotes and commit subjects are printed without flat()

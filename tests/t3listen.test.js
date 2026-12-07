@@ -1,8 +1,36 @@
 // Unit tests for t3listen's pure helpers. Run: node --test tests/*.test.js
+require("./node-version");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("path");
 const l = require(path.join(__dirname, "..", "tools", "t3listen"));
+
+test("Node 22+ entry gate rejects Node 20 before install writes any launcher, and hints use t3node.py", () => {
+  const fs = require("node:fs"), os = require("node:os"), { spawnSync } = require("node:child_process");
+  const { copyTools } = require("./fake-t3");
+  assert.match(l.nodeVersionError("20.19.1", true, true, "install", "win32", "D:\\t3-tots"), /Node 22 or newer.*v20\.19\.1.*t3node\.py.*t3listen install/);
+  assert.equal(l.nodeVersionError("22.0.0", true, true, "install"), null);
+  assert.match(l.listenCmd("setup", "win32", "D:\\t3-tots"), /py -3 "D:\\t3-tots\\t3node\.py" t3listen setup/);
+  assert.match(l.listenCmd("test", "linux", "/opt/t3-tots"), /python3 "\/opt\/t3-tots\/t3node\.py" t3listen test/);
+  const src = fs.readFileSync(path.join(__dirname, "..", "tools", "t3listen"), "utf8");
+  assert.doesNotMatch(src, /node\s+"[^"]*t3listen"/, "prompts must not tell users to invoke bare node ...t3listen");
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen-oldnode-"));
+  const stub = path.join(tmp, "fake-node20.js");
+  try {
+    copyTools(tmp);
+    fs.writeFileSync(path.join(tmp, "listen.json"), JSON.stringify({ url: "https://example.com/hook", headers: {}, machine: "m" }));
+    fs.writeFileSync(stub, 'Object.defineProperty(process.versions, "node", { value: "20.19.1" }); Object.defineProperty(process, "version", { value: "v20.19.1" });\n');
+    for (const sub of [["install"], ["setup"], ["run", "--dry-run"], ["test", "--dry-run"], ["preview-finish", "--dry-run", "--thread", "t1"]]) {
+      const r = spawnSync(process.execPath, ["-r", stub, path.join(tmp, "t3listen"), ...sub], { encoding: "utf8", windowsHide: true });
+      assert.equal(r.status, 1, `expected NODE_TOO_OLD for ${sub.join(" ")}, got: ${r.stdout + r.stderr}`);
+      assert.match(r.stderr, /NODE_TOO_OLD/, sub.join(" "));
+      assert.match(r.stderr, /t3node\.py/, sub.join(" "));
+      assert.doesNotMatch(r.stderr, /node\s+"[^"]*t3listen"/, sub.join(" "));
+    }
+    assert.equal(fs.existsSync(l.windowsLauncherPath(tmp)), false, "install under Node 20 must not write t3listen-hidden.vbs");
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
 
 test("Windows logon task uses GUI wscript.exe launcher and retains scheduler recovery", () => {
   const node = "D:\\Node 22\\node.exe", dir = "D:\\T3 Tools";
@@ -63,22 +91,24 @@ test("Windows hidden launcher propagates the supervisor exit code and wscript pa
   }
 });
 
-test("supervisor retries indefinitely, caps backoff, resets it after ten minutes, and stops after a clean exit", async () => {
+test("supervisor retries indefinitely, caps backoff, resets it after RESTART_RESET_MS (staggered past the 10-minute watchdog), and stops after a clean exit", async () => {
+  assert.ok(l.RESTART_RESET_MS > l.watchdogTimeout(undefined, {}), "RESTART_RESET_MS must exceed the default watchdog");
   const signal = new AbortController().signal;
-  const exitCodes = [...Array(260).fill(2), 3, 4, 0];
+  const exitCodes = [...Array(260).fill(2), 5, 3, 4, 0];
   const waits = [], restarts = [];
   let time = 0, starts = 0;
   await l.superviseLoop(async () => {
     starts++;
     const code = exitCodes.shift();
-    if (code === 3) time += 600000;
+    if (code === 5) time += l.watchdogTimeout(undefined, {});
+    if (code === 3) time += l.RESTART_RESET_MS;
     return code;
   }, signal, (code, delay) => restarts.push([code, delay]), async (ms) => { waits.push(ms); time += ms; }, () => time);
-  assert.equal(starts, 263);
+  assert.equal(starts, 264);
   assert.deepEqual(waits.slice(0, 8), [5000, 10000, 20000, 40000, 80000, 160000, 300000, 300000]);
-  assert.ok(waits.slice(6, 260).every((ms) => ms === 300000));
-  assert.deepEqual(restarts.slice(-2), [[3, 5000], [4, 10000]]);
-  assert.equal(waits.length, 262);
+  assert.ok(waits.slice(6, 261).every((ms) => ms === 300000), "a 10-minute watchdog exit does not reset backoff to 5s");
+  assert.deepEqual(restarts.slice(-3), [[5, 300000], [3, 5000], [4, 10000]]);
+  assert.equal(waits.length, 263);
 });
 
 test("supervisor cancels a pending restart on an explicit stop", async () => {
@@ -164,6 +194,33 @@ test("watchdog, live: T3 heartbeat replies keep the listener alive", async () =>
     await fakes.sleep(2300);
     assert.equal(child.exitCode, null);
     assert.doesNotMatch(f.out, /T3_NO_ACTIVITY/);
+  } finally { await f.close(); }
+});
+
+test("watchdog, live: missing server-runtime.json (T3 not running) pauses the watchdog and triggers no restarts or unhealthy alerts", async () => {
+  const fs = require("node:fs"), fakes = require("./fake-t3"), f = await fakes.startFake();
+  try {
+    fs.unlinkSync(path.join(f.t3Home, "server-runtime.json"));
+    const child = f.start(["--supervise"], { T3LISTEN_WATCHDOG_MS: "800" });
+    await f.waitFor(() => /T3 Code isn't running here/.test(f.out), 8000, "missing runtime message");
+    await fakes.sleep(1600);
+    assert.equal(child.exitCode, null);
+    assert.doesNotMatch(f.out, /T3_NO_ACTIVITY|LISTENER_RESTART/);
+    assert.equal(f.state()?.starts?.length, 1);
+    assert.deepEqual(f.posts.filter((e) => e.event === "listener.unhealthy"), []);
+  } finally { await f.close(); }
+});
+
+test("watchdog, live: TOKEN_REJECTED wait pauses the watchdog and does not kill the worker", async () => {
+  const fakes = require("./fake-t3"), f = await fakes.startFake({}, { upgradeMode: "refuse", authStatus: 401 });
+  try {
+    const child = f.start([], { T3LISTEN_WATCHDOG_MS: "800" });
+    await f.waitFor(() => /TOKEN_REJECTED/.test(f.out), 8000, "TOKEN_REJECTED log");
+    await fakes.sleep(1600);
+    assert.equal(child.exitCode, null);
+    assert.doesNotMatch(f.out, /T3_NO_ACTIVITY/);
+    assert.equal(f.state()?.starts?.length, 1);
+    assert.deepEqual(f.posts.filter((e) => e.event === "listener.unhealthy"), []);
   } finally { await f.close(); }
 });
 
@@ -475,8 +532,7 @@ test("systemdUnit: quotes and escapes paths and env values so spaces, quotes, % 
 test("preview-finish: NOT_FOUND in the shell list still reads an id-like query from T3; AMBIGUOUS and titles still stop", async () => {
   const fs = require("fs"), os = require("os"), http = require("http"), { execFile } = require("child_process");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen-preview-"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "t3listen"), path.join(tmp, "t3listen"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js")); fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
+  require("./fake-t3").copyTools(tmp);
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const threads = [{ id: "abcdefgh-1", title: "One" }, { id: "abcdefgh-2", title: "Two" }];
   const srv = http.createServer((req, res) => {
@@ -502,8 +558,7 @@ test("preview-finish: NOT_FOUND in the shell list still reads an id-like query f
 test("preview-finish: archivedThreads are searched; colon ids are id-like; AMBIGUOUS still stops", async () => {
   const fs = require("fs"), os = require("os"), http = require("http"), { execFile } = require("child_process");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen-preview-arch-"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "t3listen"), path.join(tmp, "t3listen"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js")); fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
+  require("./fake-t3").copyTools(tmp);
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const threads = [{ id: "abcdefgh-1", title: "Live One" }, { id: "abcdefgh-2", title: "Live Two" }];
   const archivedThreads = [{ id: "arch-thread-99", title: "Old archived" }];
@@ -537,8 +592,7 @@ test("preview-finish: usage-limit fields come from the ended run; armResume is n
   assert.ok(body.includes("usageLimitFields("), body);
   assert.ok(!body.includes("armResume("), body);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen-preview-limit-"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "t3listen"), path.join(tmp, "t3listen"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js")); fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
+  require("./fake-t3").copyTools(tmp);
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const reset = "2026-01-01T05:00:00Z";
   const thread = { id: "limit-thread-01", title: "Limited", status: "running", activeRunId: "r2", latestRunId: "r2" };
@@ -595,29 +649,33 @@ test("retry queue: when it is full, events are saved in state and come back as r
   assert.ok([S.sent["req-a"], S.sent["req-b"], S.finished["run-1"]].every((s) => !s.parked));
   assert.equal(l.keepForRetry([], S, opened), "queued");
 });
-test("redaction: quoted passwords with spaces and Bearer/Basic credentials are hidden; ordinary words are not", () => {
+test("redaction: quoted passwords, PEM blocks, URL userinfo, prefixed env vars and Bearer/Basic credentials are hidden; ordinary words are not", () => {
+  const pem = "-----BEGIN " + "PRIVATE KEY-----\nMIIE" + "A".repeat(40) + "\n-----END " + "PRIVATE KEY-----";
   for (const s of ['password = "correct horse battery staple"', 'password="abcd\\"efghijkl"', "Authorization: Bearer abcdefghijklmnopqrstuvwxyz", "Authorization: Basic dXNlcjpwYXNz", "api_key='two words here'", "passwd: 'hunter2 hunter2'", "Authorization: Bearer abcDEF1234567890xyz", "curl -H 'Authorization: Basic dXNlcjpwYXNzMTIzNDU2'", "passwords: hunter2hunter2", "tokens = abcdefghijkl",
     '{"password": "correct horse battery staple"}', '{"api_key":"abcdefghijklmnopQRST"}', 'password: "say \\"hunter2\\" please"', "password: hunter2",
-    "Bearer abcdefghijklmnop", "secret_key=supersecretvalue", "client_secret: 'abc def ghi'"]) {
+    "Bearer abcdefghijklmnop", "secret_key=supersecretvalue", "client_secret: 'abc def ghi'",
+    "DATABASE_PASSWORD=supersecretdbpass", "MY_API_KEY=abcdefghijklmnop", "postgres://alice:" + "s3cretpass@db/app", "key:\n" + pem + "\nend"]) {
     const out = l.clean(s);
     assert.match(out, /\[redacted\]/, s);
-    assert.doesNotMatch(out, /horse|efghijkl|two words|hunter2|abcDEF1234567890xyz|abcdefghijkl|dXNlcjpwYXNz|QRST|supersecret|def ghi/, s);
+    assert.doesNotMatch(out, /horse|efghijkl|two words|hunter2|abcDEF1234567890xyz|abcdefghijkl|dXNlcjpwYXNz|QRST|supersecret|def ghi|s3cretpass|MIIEAAAA/, s);
   }
-  for (const s of ["we use basic authentication here", "Bearer tokens are fine to mention", "a token: short", "Authorization: required for this endpoint", "the Authorization header is missing",
+  assert.equal(l.clean("postgres://alice:" + "s3cretpass@db/app"), "postgres://[redacted]@db/app");
+  for (const s of ["we use basic authentication here", "Bearer tokens are fine to mention", "the Authorization header is missing",
     "topsecret: value12345", "basic 0123456789abcdef is the sample", "the bearer 123456789012345 is late"]) assert.equal(l.clean(s), s);
 });
-test("redaction: export.js, survey.js and t3listen use the same pattern", () => {
+test("redaction: t3ctl, t3listen, export.js and survey.js all share tools/redact.js", () => {
   const fs = require("fs");
-  const red = (f) => fs.readFileSync(path.join(__dirname, "..", "tools", f), "utf8").match(/const RED ?= ?new RegExp\((.*)\);/)[1];
-  assert.equal(red("export.js"), red("t3listen"));
-  assert.equal(red("survey.js"), red("t3listen"));
+  for (const f of ["t3ctl", "t3listen", "export.js", "survey.js"]) {
+    const src = fs.readFileSync(path.join(__dirname, "..", "tools", f), "utf8");
+    assert.match(src, /require\(["']\.\/redact["']\)/, `${f} must reuse ./redact`);
+    assert.doesNotMatch(src, /const RED\s*=\s*new RegExp/, `${f} must not keep an inline RED regex`);
+  }
 });
 
 test("preview-finish: a thread only in T3's archived list is found by its title", async () => {
   const fs = require("fs"), os = require("os"), http = require("http"), crypto = require("crypto"), { execFile } = require("child_process");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen-preview-archived-"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "t3listen"), path.join(tmp, "t3listen"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js")); fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
+  require("./fake-t3").copyTools(tmp);
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const archived = { id: "arch-only-thread-42", title: "Shipped last week" };
   const asked = [];
@@ -657,8 +715,7 @@ test("preview-finish: a thread only in T3's archived list is found by its title"
 test("preview-finish: a failed archived-list read is named on NOT_FOUND, and a weak live match is still used", async () => {
   const fs = require("fs"), os = require("os"), http = require("http"), crypto = require("crypto"), { execFile } = require("child_process");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen-preview-archive-down-"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "t3listen"), path.join(tmp, "t3listen"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js")); fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
+  require("./fake-t3").copyTools(tmp);
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const live = { id: "live-thread-001", title: "Release follow up" };
   const srv = http.createServer((req, res) => {
