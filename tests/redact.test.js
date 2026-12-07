@@ -1,4 +1,5 @@
 // Unit and fake-server tests for t3ctl's redaction. Run: node --test tests/*.test.js
+require("./node-version");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs"), os = require("os"), path = require("path"), http = require("http"), { execFile } = require("child_process");

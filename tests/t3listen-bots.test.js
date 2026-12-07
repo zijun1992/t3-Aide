@@ -1,5 +1,6 @@
 // Bots and subscriptions: who gets which events, and that one bot's trouble never reaches another.
 // Live tests run the real t3listen against the stand-in T3 server and one webhook per bot (tests/fake-t3.js).
+require("./node-version");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("path");

@@ -1,4 +1,5 @@
 // Unit tests for t3listen's pure helpers. Run: node --test tests/*.test.js
+require("./node-version");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("path");

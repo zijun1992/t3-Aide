@@ -1,4 +1,5 @@
 // export.js against a stub T3 server: --key=value parsing, exact matches first, AMBIGUOUS, NOT_FOUND, USAGE
+require("./node-version");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs"), os = require("os"), path = require("path"), http = require("http"), { execFile } = require("child_process");

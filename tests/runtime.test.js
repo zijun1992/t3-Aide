@@ -1,4 +1,5 @@
 // The runtime file is untrusted; the bearer token must not be sent to a non-loopback host without an explicit opt-in.
+require("./node-version");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs"), os = require("os"), path = require("path"), http = require("http"), { execFile } = require("child_process");

@@ -1,4 +1,5 @@
 // t3ctl skills: install only what's missing or changed, keep local edits, verify hashes, need no token.
+require("./node-version");
 const test = require("node:test"), assert = require("node:assert");
 const fs = require("fs"), os = require("os"), path = require("path"), crypto = require("crypto");
 const { execFileSync } = require("child_process");

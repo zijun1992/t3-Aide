@@ -1,4 +1,5 @@
 // Generated state, logs, prompts and copied files must not be readable by another local user.
+require("./node-version");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs"), os = require("os"), path = require("path");
