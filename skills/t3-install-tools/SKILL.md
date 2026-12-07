@@ -93,8 +93,19 @@ def fetch(tag, p):
     f = SRC / p
     if not f.is_file(): sys.exit(f"MISSING_IN_FROM {f} - nothing installed")
     return f.read_bytes()
+SAFE_REL = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+def safe_rel(value, what):  # manifest paths become filesystem paths and shell text; allow only a plain relative path
+    if (not isinstance(value, str) or not value or len(value) > 240 or "\\" in value or value.startswith("/")
+            or any(part in ("", ".", "..") for part in value.split("/")) or not SAFE_REL.fullmatch(value)):
+        sys.exit(f"BAD_MANIFEST: unsafe {what} {value!r} - nothing installed")
+    return value
 def tools(m):  # tool entries with dest; manifests before v1.4.0 have no kind or dest (path is the installed path)
-    return [{**f, "dest": f.get("dest", f["path"])} for f in m["files"] if f.get("kind", "tool") == "tool"]
+    out = []
+    for f in m["files"]:
+        if f.get("kind", "tool") != "tool": continue
+        path = safe_rel(f["path"], "path")
+        out.append({**f, "path": path, "dest": safe_rel(f.get("dest", path), "dest")})
+    return out
 def install_box(tag, mb):
     m = json.loads(mb)
     if m.get("version") != tag: sys.exit(f"MANIFEST_MISMATCH: {tag} manifest says {m.get('version')} - nothing installed")
@@ -441,9 +452,9 @@ Remove-Item -Recurse -Force $T; Set-Content -Encoding ascii (Join-Path $D 'VERSI
 '@))""")
     else:
         d = f"\"$HOME\"'{d[1:]}'" if d.startswith("~") else f"'{d}'"
-        rows = "\n".join(f"get {f['path']} {f['dest']} {f['sha256']}" for f in fl)
+        rows = "\n".join(f"get '{f['path']}' '{f['dest']}' '{f['sha256']}'" for f in fl)
         ex = " ".join(f'"$D/{p}"' for p in ("t3ctl", "t3listen", "t3ui") if any(f["dest"] == p for f in fl))
-        mv = " ".join(f["dest"] for f in fl)
+        mv = " ".join(f'"{f["dest"]}"' for f in fl)
         dl = (f'gh api "{api}$1?ref={tag}" -H "Accept: application/vnd.github.raw" > "$T/$2"' if GH else
               'if command -v curl >/dev/null 2>&1; then curl -fsSL "$B$1" -o "$T/$2"; else wget -qO "$T/$2" "$B$1"; fi')
         print(f"""sh -s <<'T3TOTS_EOF'

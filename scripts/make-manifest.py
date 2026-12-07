@@ -10,10 +10,19 @@ Tools also have targets (which computers get them) and purpose. A tool's dest is
 tools folder, which stays flat: tools/windows/ and tools/macos/ files sit next to t3ctl when installed.
 A skill's dest is relative to the agent's skills folder (see `t3ctl skills`).
 """
-import hashlib, json, pathlib, subprocess, sys
+import hashlib, json, pathlib, re, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REPO = "Deepusleepy/t3-tots"
+SAFE_REL = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+
+
+def safe_rel(value, what):
+    """A manifest path is written to disk and can be interpolated into a shell command: allow only a plain relative path."""
+    if (not isinstance(value, str) or not value or len(value) > 240 or "\\" in value or value.startswith("/")
+            or any(part in ("", ".", "..") for part in value.split("/")) or not SAFE_REL.fullmatch(value)):
+        raise SystemExit(f"BAD_MANIFEST: unsafe {what} {value!r}")
+    return value
 ALL = ["macos", "linux", "windows", "box"]
 TOOLS = [  # repo path, installed path, targets, purpose
     ("tools/t3q.py", "t3q.py", ALL, "read-only T3 database queries"),
@@ -46,6 +55,7 @@ def repo_files(folder):
 
 
 def entry(path, dest, kind, **extra):
+    path, dest = safe_rel(path, "path"), safe_rel(dest, "dest")
     data = (ROOT / path).read_bytes()
     return {"path": path, "dest": dest, "kind": kind, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), **extra}
 
