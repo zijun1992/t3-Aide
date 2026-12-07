@@ -212,6 +212,75 @@ class Fetcher(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(os.access(self.tmp / "lin" / "t3ctl", os.X_OK)); self.assertTrue((self.tmp / "lin" / "manifest.json").is_file())
 
+    def test_version_ordering_and_no_aide_downgrade(self):
+        ns = {"re": re}
+        exec(FETCHER[FETCHER.index("def vt(v):"):FETCHER.index('cmd = args[0] if args else "box"')], ns)
+        vt = ns["vt"]
+        ordered = ["v1.5.2", "v1.5.2-aide.1", "v1.5.2-aide.2", "v1.5.2-aide.9", "v1.5.2-aide.10", "v1.5.3", "v1.5.3-aide.1"]
+        for a, b in zip(ordered, ordered[1:]):
+            self.assertLess(vt(a), vt(b), f"expected {a} < {b}: {vt(a)} vs {vt(b)}")
+        self.assertEqual(vt("v1.5.2"), (1, 5, 2, 0))
+        self.assertEqual(vt("v1.5.2-aide.2"), (1, 5, 2, 2))
+        self.assertGreater(vt("v1.5.3"), vt("v1.5.2-aide.9"))
+
+        # End-to-end box check: never downgrade v1.5.2-aide.2 to v1.5.2-aide.1, but do upgrade plain v1.5.2 to v1.5.2-aide.1
+        pin = MANIFEST["version"]
+        m = re.match(r"^v(\d+\.\d+\.\d+)(?:-aide\.(\d+))?$", pin)
+        self.assertIsNotNone(m, pin)
+        base, rev = m.group(1), int(m.group(2) or 0)
+        newer = f"v{base}-aide.{rev + 1}"
+        self.dst.mkdir(parents=True, exist_ok=True)
+        (self.dst / "VERSION").write_text(newer + "\n")
+        (self.dst / "t3ctl").write_text("newer aide tools\n")
+        r = run(self.f, "box", "--from", str(ROOT), dst=self.dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("newer than this script's pin", r.stdout)
+        self.assertEqual((self.dst / "VERSION").read_text().strip(), newer)
+        self.assertEqual((self.dst / "t3ctl").read_text(), "newer aide tools\n")
+        if rev > 0:
+            (self.dst / "VERSION").write_text(f"v{base}\n")
+            r = run(self.f, "box", "--from", str(ROOT), dst=self.dst)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("files verified", r.stdout)
+            self.assertEqual((self.dst / "VERSION").read_text().strip(), pin)
+
+    def test_windows_emit_tolerates_configure_failure(self):
+        run(self.f, "box", "--from", str(ROOT), dst=self.dst)
+        win = run(self.f, "emit", "windows", "~\\t3-tots", dst=self.dst).stdout
+        self.assertIn("$ErrorActionPreference = 'Continue'", win)
+        self.assertIn("note: t3node.py --configure", win)
+        self.assertIn("$global:LASTEXITCODE = 0", win)
+        if os.name != "nt" or not shutil.which("powershell.exe"):
+            return
+        import functools, http.server, threading
+        class QuietHandler(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *a): pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(QuietHandler, directory=str(ROOT)))
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            target = self.tmp / "win-install"
+            ps_cmd = run(self.f, "emit", "windows", str(target), dst=self.dst,
+                         env={"T3TOTS_RAW_BASE": f"http://127.0.0.1:{srv.server_address[1]}/"}).stdout
+            py_dirs = [str(pathlib.Path(sys.executable).parent)]
+            py_launcher = shutil.which("py")
+            if py_launcher:
+                py_dirs.append(str(pathlib.Path(py_launcher).parent))
+            py_dirs.append(str(pathlib.Path(os.environ["SystemRoot"]) / "System32"))
+            py_dirs.append(str(pathlib.Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0"))
+            env = {**os.environ, "PATH": os.pathsep.join(py_dirs)}
+            r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                               capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("NODE_TOO_OLD", r.stdout)
+            self.assertIn("note: t3node.py --configure exited", r.stdout)
+            self.assertIn("files verified", r.stdout)
+            self.assertEqual((target / "VERSION").read_text().strip(), MANIFEST["version"])
+            self.assertTrue((target / "t3ctl.cmd").is_file())
+            self.assertFalse((target / "node-path").exists())
+        finally:
+            srv.shutdown(); srv.server_close()
+
 
 class SyncSkills(unittest.TestCase):
     def setUp(self):

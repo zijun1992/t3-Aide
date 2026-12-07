@@ -371,9 +371,17 @@ def skills(tag, write=False, show=None, placeholders=False, base=None, base_src=
             "yours_kept": sorted(s for s, v in st.items() if v.startswith("yours")), "backups": back.as_posix() if back else None, "not_in_release_ask_default_keep": gone}, indent=1), "utf-8")
         print(f"OK skills {tag}: {len(todo)} prepared in {out} (apply in PLAN.json order, t3-install-tools last)" + (f"; {len(ask)} to ask the owner about (ask_the_owner in PLAN.json)" if ask else "") + (f"; live copies backed up in {back}" if back else ""))
     if state: save_state({s: r for s, r in state.items() if s in live})
+def vt(v):
+    # Version sort key: (major, minor, patch, aide_rev).
+    # Upstream releases without -aide.<N> get aide_rev = 0, so:
+    # v1.5.2 < v1.5.2-aide.1 < v1.5.2-aide.2 < v1.5.3 (never downgrade across aide revisions).
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:-aide\.(\d+))?(?:$|[+-])", str(v).strip())
+    if m:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4) or 0))
+    nums = [int(x) for x in re.findall(r"\d+", str(v))]
+    return tuple((nums + [0, 0, 0, 0])[:4])
 cmd = args[0] if args else "box"
 if cmd == "box":
-    vt = lambda v: tuple(int(x) for x in re.findall(r"\d+", v)[:3])
     cur = (DST / "VERSION").read_text().strip() if (DST / "VERSION").exists() else ""
     # An update installs the new tools first and this script last. Until it is replaced (for example while the owner still
     # has to answer about their edit of t3-install-tools), it must not put its own older release back.
@@ -455,8 +463,18 @@ foreach ($x in $L) {{ $o=Join-Path $D $x[1]; New-Item -ItemType Directory -Force
 Remove-Item -Recurse -Force $T; Set-Content -Encoding ascii (Join-Path $D 'VERSION') '{tag}'
 if ($L | Where-Object {{ $_[1] -eq 't3node.py' }}) {{
   $launch = Join-Path $D 't3node.py'
-  if (Get-Command py -ErrorAction SilentlyContinue) {{ py -3 $launch --configure }}
-  elseif (Get-Command python -ErrorAction SilentlyContinue) {{ python $launch --configure }}
+  $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try {{
+    $cfgOut = $null; $cfgRan = $false
+    if (Get-Command py -ErrorAction SilentlyContinue) {{ $cfgOut = & py -3 $launch --configure 2>&1; $cfgRan = $true }}
+    elseif (Get-Command python -ErrorAction SilentlyContinue) {{ $cfgOut = & python $launch --configure 2>&1; $cfgRan = $true }}
+    if ($cfgRan -and $LASTEXITCODE -ne 0) {{
+      Write-Output "note: t3node.py --configure exited $LASTEXITCODE (tools were still installed): $($cfgOut -join ' ')"
+      $global:LASTEXITCODE = 0
+    }} elseif ($cfgOut) {{ $cfgOut | ForEach-Object {{ "$_" }} }}
+  }} catch {{
+    Write-Output "note: t3node.py --configure skipped (tools were still installed): $($_.Exception.Message)"
+  }} finally {{ $ErrorActionPreference = $prevEap }}
 }}
 "OK {tag}: $($L.Count) files verified in $D"
 '@))""")
