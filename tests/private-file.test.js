@@ -182,5 +182,6 @@ test("state, logs, watch state, prompts and copied files all use the private hel
   const t3ctl = read("t3ctl"), t3listen = read("t3listen");
   for (const needle of ["writePrivate(HERE", "writePrivate(STARTED", "writePrivate(f, text)", "copyPrivate(f.path, dst)", "writePrivate(sf"]) assert.ok(t3ctl.includes(needle), needle);
   for (const needle of ["writePrivate(CONF", "writePrivate(STATE", "appendPrivate(LOG"]) assert.ok(t3listen.includes(needle), needle);
+  assert.ok(read("export.js").includes("writePrivate("), "export.js --out uses writePrivate");
   assert.match(t3listen, /const sh = \([^)]*\) => cp\.execFileSync\([^)]*windowsHide:\s*true/, "t3listen sh() hides console windows");
 });

@@ -14,6 +14,10 @@ const { writePrivate, appendPrivate } = (() => { try { return require("./private
   if (e.code !== "MODULE_NOT_FOUND") throw e;
   console.error("TOOLS_INCOMPLETE: private-file.js must be next to t3listen. Reinstall the tools (t3-install-tools)."); process.exit(1);
 } })();
+const { RED, clean, cleanEvent, redact: redactText } = (() => { try { return require("./redact"); } catch (e) {
+  if (e.code !== "MODULE_NOT_FOUND") throw e;
+  console.error("TOOLS_INCOMPLETE: redact.js must be next to t3listen. Reinstall the tools (t3-install-tools)."); process.exit(1);
+} })();
 const HOME = os.homedir(), DIR = __dirname, CONF = path.join(DIR, "listen.json"), HERE = path.join(DIR, "answered-here.json"), STATE = path.join(DIR, "listen-state.json"), LOG = path.join(DIR, "listen.log"), PID = path.join(DIR, "listen.pid");
 const LABEL = process.env.T3LISTEN_LABEL || "com.t3tots.listen", TASK = process.env.T3LISTEN_LABEL || "T3 Tots listener";
 const argv = process.argv.slice(2), cmd = argv[0] && !argv[0].startsWith("--") ? argv[0] : "run", flag = (f) => argv.includes(f);
@@ -265,17 +269,6 @@ async function threadSnap(ep, id) {
 // ---------- request details (same shape as `t3ctl pending --json`) ----------
 const SKIP_KINDS = new Set(["dynamic_tool_call", "auth_refresh"]);
 // short context for the chat: the thread's last assistant text before the question (else the last user prompt), redacted and trimmed
-// SECRET_KEYS: word for word the same as scripts/scan-private.py (tests/install_test.py checks)
-const SECRET_KEYS = String.raw`sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|(?:sk|rk)_[a-z]+_[A-Za-z0-9_]{16,}|whsec_[A-Za-z0-9+/=_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{30,}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY-----|https://hooks\.slack\.com/services/[A-Za-z0-9/]+|https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[\w-]+`;
-const RED = new RegExp(`(${SECRET_KEYS}|eyJ[A-Za-z0-9_-]{15,}\\.[A-Za-z0-9_.-]+|\\b(?:(?:api|secret|access|private|client)[_-]?(?:key|secret)s?|tokens?|secrets?|passwds?|passwords?)["']?\\s*[:=]\\s*(?:"(?:[^"\\\\\\n]|\\\\.){4,}"|'(?:[^'\\\\\\n]|\\\\.){4,}'|\\S{6,})|\\bauthorization\\s*[:=]\\s*(?:(?:bearer|basic|token)\\s+)?[A-Za-z0-9._~+/=-]{12,}|\\bbearer\\s+[A-Za-z0-9._~+/=-]{16,})`, "gi");
-const clean = (t) => { t = String(t).replace(RED, "[redacted]"); return HOME && HOME.length > 1 ? t.split(HOME).join("~") : t; };
-// every text field of an event (questions, option labels, approval prompt, title, answers, errors) is redacted before it is sent, logged or previewed; ids are kept
-function cleanEvent(v, k = "") {
-  if (typeof v === "string") return /(^id$|Id$)/.test(k) ? v : clean(v);
-  if (Array.isArray(v)) return v.map((x) => cleanEvent(x, k));
-  if (v && typeof v === "object") { for (const key of Object.keys(v)) v[key] = cleanEvent(v[key], key); return v; }
-  return v;
-}
 const trim = (t, n) => { t = clean(t).replace(/\s+/g, " ").trim(); return t.length > n ? t.slice(0, n - 1).trimEnd() + "…" : t; };
 function contextOf(p, it) {
   const items = p.turnItems || [], end = it ? items.indexOf(it) : items.length; let user = null;
@@ -320,11 +313,11 @@ function rateLimitPause(status, body = "", retryAfter = null, now = Date.now()) 
   return Number.isFinite(asked) ? Math.min(Math.max(asked, 60000), 864e5) : RATE_LIMIT_PAUSE_MS;
 }
 const RETRYABLE = (st, body = "") => st === 408 || st === 429 || st >= 500 || /rate.?limit|too many|try again/i.test(body); // some webhook hosts send rate limits as 400
-function redact(s) { // never let the webhook URL or header values reach the log
+function redact(s) { // never let the webhook URL, header values or embedded secrets reach the log
   s = String(s || ""); const hooks = C ? [C, ...Object.values((C.routing && C.routing.bots) || {})] : [];
   const secrets = hooks.flatMap((h) => [h.url, ...Object.values(h.headers || {}).flatMap((v) => [v, ...String(v).split(/\s+/)])]).filter((v) => v && String(v).length > 7);
   for (const v of secrets.sort((a, b) => String(b).length - String(a).length)) s = s.split(String(v)).join("[redacted]");
-  return s.replace(/\s+/g, " ").trim().slice(0, 500);
+  return redactText(s).replace(/\s+/g, " ").trim().slice(0, 500);
 }
 // The shell stream has no client-focus signal, so ask the OS which app is in front and how long input has been idle.
 // Neither probe needs extra permissions or reads window titles or thread text. Linux has no probe: X11 and Wayland desktops share no way to ask.

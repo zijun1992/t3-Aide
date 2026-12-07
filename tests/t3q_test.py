@@ -243,4 +243,21 @@ class T3qTest(unittest.TestCase):
         self.assertRegex(out, r"ESTIMATES: 8\.0M tokens .* \$8\.25")
         self.assertRegex(out, r"m: 8\.0M tok \S+ \$8\.25")
 
+    def test_redacts_pem_userinfo_and_prefixed_env_even_across_waiting_truncation(self):
+        make_db(self.dir)
+        pem = "-----BEGIN " + "PRIVATE KEY-----\nMIIE" + "D" * 40 + "\n-----END " + "PRIVATE KEY-----"
+        reply = ("x" * 390) + " DATABASE_PASSWORD=" + "hunter2secret " + pem + " postgres://alice:" + "s3cretpass@db/app " + ("y" * 520) + " Should I proceed?"
+        db = sqlite3.connect(os.path.join(self.dir, "statev2.sqlite"))
+        db.execute("insert into orchestration_v2_projection_threads values (?,?,?,?,?,null,null,?)",
+                   ("t-sec", "p1", "Secret MY_API_KEY=" + "abcdefghijklmnop", iso(5), iso(1), json.dumps({"creationSource": "web"})))
+        db.execute("insert into orchestration_v2_projection_runs values (?,?,1,?,?,null,?)", ("r-t-sec", "t-sec", "completed", iso(3), json.dumps({})))
+        db.execute("insert into orchestration_v2_projection_messages values (?,?,?,?)", ("t-sec", "assistant", iso(1), json.dumps({"text": reply})))
+        db.commit(); db.close()
+        for cmd, env in (("overview", {}), ("waiting", {}), ("thread", {"T3_Q": "t-sec"})):
+            out, code = run(self.dir, cmd, rc=True, **env)
+            self.assertEqual(code, 0, out)
+            for bad in ("hunter2secret", "MIIEDDDD", "s3cretpass", "abcdefghijklmnop"):
+                self.assertNotIn(bad, out, f"{cmd} leaked {bad}")
+            self.assertIn("[redacted]", out, cmd)
+
 if __name__ == "__main__": unittest.main(verbosity=1)

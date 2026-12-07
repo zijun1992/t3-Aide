@@ -328,9 +328,12 @@ class ScanPrivate(unittest.TestCase):
         r = self.run_scan(); self.assertEqual(r.returncode, 0); self.assertIn("warning:", r.stdout)  # plain scans only warn
 
     def test_tools_redact_with_the_same_secret_patterns(self):
-        for f in ("tools/t3listen", "tools/redact.js", "tools/export.js", "tools/survey.js"):
-            m = re.search(r"const SECRET_KEYS = String\.raw`([^`]*)`;", (ROOT / f).read_text())
-            self.assertTrue(m, f); self.assertEqual(m.group(1), self.m.SECRET_KEYS, f)
+        m = re.search(r"const SECRET_KEYS = String\.raw`([^`]*)`;", (ROOT / "tools/redact.js").read_text(encoding="utf-8"))
+        self.assertTrue(m, "tools/redact.js"); self.assertEqual(m.group(1), self.m.SECRET_KEYS, "tools/redact.js")
+        for f in ("tools/t3ctl", "tools/t3listen", "tools/export.js", "tools/survey.js"):
+            src = (ROOT / f).read_text(encoding="utf-8")
+            self.assertRegex(src, r'require\(["\']\./redact["\']\)', f"{f} must use shared tools/redact.js")
+            self.assertNotIn("const SECRET_KEYS", src, f"{f} should not duplicate SECRET_KEYS")
         m = re.search(r'^SECRET_KEYS = r"(.*)"$', (ROOT / "tools/t3q.py").read_text(encoding="utf-8"), re.M)
         self.assertTrue(m, "tools/t3q.py"); self.assertEqual(m.group(1), self.m.SECRET_KEYS, "tools/t3q.py")
 
@@ -340,6 +343,12 @@ class ScanPrivate(unittest.TestCase):
         out = ns["flat"]("key sk-ant-api03-" + "abcdefghijklmnopqrstuvwxyz012345" + " then ghp_" + "abcdefghijklmnopqrstuvwxyz0123" + " then Bearer " + "abcdefghijklmnop1234" + " done", 400)
         self.assertEqual(out, "key [redacted] then [redacted] then [redacted] done")
         self.assertEqual(ns["flat"]("nothing secret here, just words", 400), "nothing secret here, just words")
+        pem = "-----BEGIN " + "PRIVATE KEY-----\nMIIE" + "A" * 40 + "\n-----END " + "PRIVATE KEY-----"
+        self.assertEqual(ns["flat"](f"before {pem} after", 400), "before [redacted] after")
+        for sample, bad in (("DATABASE_PASSWORD=" + "hunter2secret", "hunter2secret"), ("MY_API_KEY=" + "abcdefghijklmnop", "abcdefghijklmnop"),
+                            ("postgres://alice:" + "s3cretpass@db/app", "s3cretpass")):
+            red = ns["flat"](sample, 400)
+            self.assertNotIn(bad, red, sample); self.assertIn("[redacted]", red, sample)
         import io, contextlib
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):  # titles, git remotes and commit subjects are printed without flat()

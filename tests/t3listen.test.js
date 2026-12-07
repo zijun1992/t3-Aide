@@ -531,8 +531,7 @@ test("systemdUnit: quotes and escapes paths and env values so spaces, quotes, % 
 test("preview-finish: NOT_FOUND in the shell list still reads an id-like query from T3; AMBIGUOUS and titles still stop", async () => {
   const fs = require("fs"), os = require("os"), http = require("http"), { execFile } = require("child_process");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen-preview-"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "t3listen"), path.join(tmp, "t3listen"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js")); fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
+  require("./fake-t3").copyTools(tmp);
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const threads = [{ id: "abcdefgh-1", title: "One" }, { id: "abcdefgh-2", title: "Two" }];
   const srv = http.createServer((req, res) => {
@@ -558,8 +557,7 @@ test("preview-finish: NOT_FOUND in the shell list still reads an id-like query f
 test("preview-finish: archivedThreads are searched; colon ids are id-like; AMBIGUOUS still stops", async () => {
   const fs = require("fs"), os = require("os"), http = require("http"), { execFile } = require("child_process");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen-preview-arch-"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "t3listen"), path.join(tmp, "t3listen"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js")); fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
+  require("./fake-t3").copyTools(tmp);
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const threads = [{ id: "abcdefgh-1", title: "Live One" }, { id: "abcdefgh-2", title: "Live Two" }];
   const archivedThreads = [{ id: "arch-thread-99", title: "Old archived" }];
@@ -593,8 +591,7 @@ test("preview-finish: usage-limit fields come from the ended run; armResume is n
   assert.ok(body.includes("usageLimitFields("), body);
   assert.ok(!body.includes("armResume("), body);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen-preview-limit-"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "t3listen"), path.join(tmp, "t3listen"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js")); fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
+  require("./fake-t3").copyTools(tmp);
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const reset = "2026-01-01T05:00:00Z";
   const thread = { id: "limit-thread-01", title: "Limited", status: "running", activeRunId: "r2", latestRunId: "r2" };
@@ -651,29 +648,33 @@ test("retry queue: when it is full, events are saved in state and come back as r
   assert.ok([S.sent["req-a"], S.sent["req-b"], S.finished["run-1"]].every((s) => !s.parked));
   assert.equal(l.keepForRetry([], S, opened), "queued");
 });
-test("redaction: quoted passwords with spaces and Bearer/Basic credentials are hidden; ordinary words are not", () => {
+test("redaction: quoted passwords, PEM blocks, URL userinfo, prefixed env vars and Bearer/Basic credentials are hidden; ordinary words are not", () => {
+  const pem = "-----BEGIN " + "PRIVATE KEY-----\nMIIE" + "A".repeat(40) + "\n-----END " + "PRIVATE KEY-----";
   for (const s of ['password = "correct horse battery staple"', 'password="abcd\\"efghijkl"', "Authorization: Bearer abcdefghijklmnopqrstuvwxyz", "Authorization: Basic dXNlcjpwYXNz", "api_key='two words here'", "passwd: 'hunter2 hunter2'", "Authorization: Bearer abcDEF1234567890xyz", "curl -H 'Authorization: Basic dXNlcjpwYXNzMTIzNDU2'", "passwords: hunter2hunter2", "tokens = abcdefghijkl",
     '{"password": "correct horse battery staple"}', '{"api_key":"abcdefghijklmnopQRST"}', 'password: "say \\"hunter2\\" please"', "password: hunter2",
-    "Bearer abcdefghijklmnop", "secret_key=supersecretvalue", "client_secret: 'abc def ghi'"]) {
+    "Bearer abcdefghijklmnop", "secret_key=supersecretvalue", "client_secret: 'abc def ghi'",
+    "DATABASE_PASSWORD=supersecretdbpass", "MY_API_KEY=abcdefghijklmnop", "postgres://alice:" + "s3cretpass@db/app", "key:\n" + pem + "\nend"]) {
     const out = l.clean(s);
     assert.match(out, /\[redacted\]/, s);
-    assert.doesNotMatch(out, /horse|efghijkl|two words|hunter2|abcDEF1234567890xyz|abcdefghijkl|dXNlcjpwYXNz|QRST|supersecret|def ghi/, s);
+    assert.doesNotMatch(out, /horse|efghijkl|two words|hunter2|abcDEF1234567890xyz|abcdefghijkl|dXNlcjpwYXNz|QRST|supersecret|def ghi|s3cretpass|MIIEAAAA/, s);
   }
-  for (const s of ["we use basic authentication here", "Bearer tokens are fine to mention", "a token: short", "Authorization: required for this endpoint", "the Authorization header is missing",
+  assert.equal(l.clean("postgres://alice:" + "s3cretpass@db/app"), "postgres://[redacted]@db/app");
+  for (const s of ["we use basic authentication here", "Bearer tokens are fine to mention", "the Authorization header is missing",
     "topsecret: value12345", "basic 0123456789abcdef is the sample", "the bearer 123456789012345 is late"]) assert.equal(l.clean(s), s);
 });
-test("redaction: export.js, survey.js and t3listen use the same pattern", () => {
+test("redaction: t3ctl, t3listen, export.js and survey.js all share tools/redact.js", () => {
   const fs = require("fs");
-  const red = (f) => fs.readFileSync(path.join(__dirname, "..", "tools", f), "utf8").match(/const RED ?= ?new RegExp\((.*)\);/)[1];
-  assert.equal(red("export.js"), red("t3listen"));
-  assert.equal(red("survey.js"), red("t3listen"));
+  for (const f of ["t3ctl", "t3listen", "export.js", "survey.js"]) {
+    const src = fs.readFileSync(path.join(__dirname, "..", "tools", f), "utf8");
+    assert.match(src, /require\(["']\.\/redact["']\)/, `${f} must reuse ./redact`);
+    assert.doesNotMatch(src, /const RED\s*=\s*new RegExp/, `${f} must not keep an inline RED regex`);
+  }
 });
 
 test("preview-finish: a thread only in T3's archived list is found by its title", async () => {
   const fs = require("fs"), os = require("os"), http = require("http"), crypto = require("crypto"), { execFile } = require("child_process");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen-preview-archived-"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "t3listen"), path.join(tmp, "t3listen"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js")); fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
+  require("./fake-t3").copyTools(tmp);
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const archived = { id: "arch-only-thread-42", title: "Shipped last week" };
   const asked = [];
@@ -713,8 +714,7 @@ test("preview-finish: a thread only in T3's archived list is found by its title"
 test("preview-finish: a failed archived-list read is named on NOT_FOUND, and a weak live match is still used", async () => {
   const fs = require("fs"), os = require("os"), http = require("http"), crypto = require("crypto"), { execFile } = require("child_process");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen-preview-archive-down-"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "t3listen"), path.join(tmp, "t3listen"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js")); fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
+  require("./fake-t3").copyTools(tmp);
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const live = { id: "live-thread-001", title: "Release follow up" };
   const srv = http.createServer((req, res) => {

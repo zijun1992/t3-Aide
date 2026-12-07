@@ -51,17 +51,17 @@ goes to its manifest `dest` (tools/windows/t3ctl.cmd becomes t3ctl.cmd)."""
 import difflib, hashlib, json, os, pathlib, re, shutil, subprocess, sys, time, unicodedata, urllib.error, urllib.request
 REPO = "zijun1992/t3-Aide"; PIN = "v1.5.2-aide.1"
 PINNED = {
- "tools/t3q.py": ["t3q.py", "12d29e79ae4db85a25ee89385255195bc1fd3680715065c55d2a91160ba7e023"],
+ "tools/t3q.py": ["t3q.py", "b9829ac6521b03d69c37aae39171cad49b82fd00659b4939bb3c168f79b5852c"],
  "tools/t3node.py": ["t3node.py", "3025ff1c79952a3e417919442f3d06d2cb7fddcfb35f23bb3ce73b907af8ad74"],
  "tools/thread-match.js": ["thread-match.js", "4127b89c1a4235c970e02bf450d227402ed4bf6d98b927e148463c1352918113"],
  "tools/redact.js": ["redact.js", "9ffc81743d00a35f3d8be22c3adb4b96aa1bb8660f8a3052fd226fb1946eb142"],
  "tools/private-file.js": ["private-file.js", "418413f84b3deca783d5f532787159403f9c0be2353ae9b6530413bbcaa82957"],
- "tools/t3ctl": ["t3ctl", "681362fa18f6808cb4f6a1309ea317b32bed7d420593dcfcab02994a10387d0b"],
+ "tools/t3ctl": ["t3ctl", "76b82c5f87ad50376f7d423a649f57f1bb6ae1807f42d607435bce951996391d"],
  "tools/windows/t3ctl.cmd": ["t3ctl.cmd", "0b832b6954715dfa936df97d5df024d022e1684f07a044091ff635bd5ecef21e"],
- "tools/t3listen": ["t3listen", "9a9bfbd30ef0ee564f8c0488c4803a2e271bcb542ffee77bae3dd25276382c38"],
+ "tools/t3listen": ["t3listen", "d924e0aa3fd9b295526016a398aa72af5e3c66feaf2e1b889ca74a4ffd0fd2b8"],
  "tools/windows/t3listen.cmd": ["t3listen.cmd", "ac2e21eef38832ce2330292c565c405d9c0442a03f6a8456245b5742a624e786"],
- "tools/export.js": ["export.js", "666093930cf3f2cafa270e7859635d243e81e490d4d8fee4f89da8e1c522773b"],
- "tools/survey.js": ["survey.js", "2b7626993882eb6fccfef6bca90d366c8c3a3bc54542013e99882f36890047a1"],
+ "tools/export.js": ["export.js", "2f5f285a36df47f8de2d6e5f5852abcf8bffaeec1762cd40f6d130c63ff8f429"],
+ "tools/survey.js": ["survey.js", "5c4aeee75a72360df3f9eb241ce551901b4c898609eee4c52a69dd3f0738aceb"],
  "tools/t3ui": ["t3ui", "221951527b7250375dc97ec63fababa09e693b3af0e5ae1132d42aee67f2b23f"],
  "tools/macos/ui-dump.applescript": ["ui-dump.applescript", "c27003dd85b3ff3a67163b598d4afad1c1d09629f8f6ff5370bd1d69f5f16db1"],
  "tools/macos/ui-menuitem.applescript": ["ui-menuitem.applescript", "58280f8b42140398d98481549abb1a99cd5d83457e41cd53553813687732b111"],
