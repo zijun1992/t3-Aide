@@ -47,6 +47,23 @@ if (require.main === module) {
   process.on("unhandledRejection", () => fatal("unhandled rejection"));
 }
 const die = (code, msg) => { console.error(`${code}: ${msg}`); process.exit(1); };
+const listenCmd = (sub, platform = process.platform, dir = DIR) =>
+  platform === "win32"
+    ? `py -3 "${path.win32.join(dir, "t3node.py")}" t3listen ${sub}`
+    : `python3 "${path.posix.join(dir, "t3node.py")}" t3listen ${sub}`;
+const NODE22_CMDS = new Set(["run", "setup", "test", "preview-finish", "install", "bots", "bot", "subscribe", "unsubscribe"]);
+function nodeVersionError(version = process.versions.node, hasWebSocket = typeof WebSocket !== "undefined", hasFetch = typeof fetch !== "undefined", sub = cmd, platform = process.platform, dir = DIR) {
+  const cleanVer = String(version || "").replace(/^v/, "");
+  const major = Number(cleanVer.split(".")[0]);
+  if (!(major >= 22) || !hasWebSocket || !hasFetch) {
+    return `t3listen needs Node 22 or newer (found v${cleanVer || "?"}). Run via: ${listenCmd(sub || "run", platform, dir)}`;
+  }
+  return null;
+}
+function requireNode22(sub = cmd) {
+  const msg = nodeVersionError(process.versions.node, typeof WebSocket !== "undefined", typeof fetch !== "undefined", sub);
+  if (msg) die("NODE_TOO_OLD", msg);
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const readJSON = (f, d) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return d; } };
 function fetchWithTimeout(url, options, send = fetch, defaultMs = 20000) {
@@ -177,7 +194,7 @@ function watchdogTimeout(minutes, env = process.env) {
 function loadConfig() {
   const c = readJSON(CONF, null);
   if (!c) { if (DRY) return { machine: os.hostname().replace(/\.local$/, ""), approvals: flag("--approvals"), skipStaleMinutes: staleMinutes(optv("--skip-stale")), watchdogMs: watchdogTimeout(), filters: null, routing: compileRouting({}), ...reliability({}), ...presenceSettings({}) };
-    die("NO_LISTEN_CONFIG", `no listen.json next to t3listen. Create it with: node "${path.join(DIR, "t3listen")}" setup  (or use --dry-run)`); }
+    die("NO_LISTEN_CONFIG", `no listen.json next to t3listen. Create it with: ${listenCmd("setup")}  (or use --dry-run)`); }
   if (!DRY && !/^https:\/\//.test(c.url || "") && !/^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(c.url || "")) die("BAD_LISTEN_CONFIG", "listen.json url must start with https:// (http only for localhost)");
   return { url: c.url, headers: c.headers || {}, machine: c.machine || os.hostname().replace(/\.local$/, ""), approvals: c.approvals === true || flag("--approvals"),
     skipStaleMinutes: staleMinutes(c.skipStaleMinutes), watchdogMs: watchdogTimeout(c.watchdogMinutes), filters: configFilters(c.filters), routing: configRouting(c), ...reliability(c), ...configPresence(c) };
@@ -201,7 +218,7 @@ async function setup() {
   const { url, headers } = await readHook("T3 Tots listener setup");
   const old = readJSON(CONF, {}), c = { ...old, url, headers, machine: optv("--machine") || old.machine || os.hostname().replace(/\.local$/, ""), approvals: old.approvals === true, skipStaleMinutes: old.skipStaleMinutes ?? 1440 };
   saveConf(c);
-  console.log(`saved listen.json (url set, ${Object.keys(headers).length} header(s), machine "${c.machine}", approvals ${c.approvals ? "on" : "off"}). Test it with: node "${path.join(DIR, "t3listen")}" test`);
+  console.log(`saved listen.json (url set, ${Object.keys(headers).length} header(s), machine "${c.machine}", approvals ${c.approvals ? "on" : "off"}). Test it with: ${listenCmd("test")}`);
 }
 
 // ---------- T3 connection (same discovery as t3ctl) ----------
@@ -1085,7 +1102,8 @@ async function onItem(ep, v, full, ctx = {}) {
 }
 
 async function run() {
-  C = loadConfig(); if (+process.versions.node.split(".")[0] < 22 || typeof WebSocket === "undefined") die("NODE_TOO_OLD", `t3listen needs Node 22 or newer (found ${process.version})`);
+  requireNode22("run");
+  C = loadConfig();
   if (!DRY) {
     const other = +(fs.existsSync(PID) && fs.readFileSync(PID, "utf8")); if (other && other !== process.pid && pidIsListener(other)) die("ALREADY_RUNNING", `another t3listen is running (pid ${other})`);
     fs.writeFileSync(PID, String(process.pid)); process.on("exit", () => { try { if (+fs.readFileSync(PID, "utf8") === process.pid) fs.unlinkSync(PID); } catch {} });
@@ -1291,7 +1309,8 @@ function windowsStartupScript(lnk, dir, systemRoot = process.env.SystemRoot || "
   return `$ErrorActionPreference='Stop'; $w=New-Object -ComObject WScript.Shell; $l=$w.CreateShortcut(${psq(lnk)}); $l.TargetPath=${psq(wscript)}; $l.Arguments=${psq(args)}; $l.WorkingDirectory=${psq(dir)}; $l.WindowStyle=1; $l.Save(); Start-Process -FilePath $l.TargetPath -ArgumentList $l.Arguments -WorkingDirectory ${psq(dir)}`;
 }
 function install() {
-  if (!fs.existsSync(CONF) && !extra.includes("--dry-run")) die("NO_LISTEN_CONFIG", `run setup first: node "${SELF}" setup`);
+  requireNode22("install");
+  if (!fs.existsSync(CONF) && !extra.includes("--dry-run")) die("NO_LISTEN_CONFIG", `run setup first: ${listenCmd("setup")}`);
   const node = stableNode(process.execPath), args = installArgs();
   if (process.platform === "darwin") {
     const env = Object.entries(autostartEnv()).map(([k, v]) => `<key>${k}</key><string>${xml(v)}</string>`).join("");
@@ -1409,7 +1428,7 @@ function botText(name, b) {
 const botLines = (c) => [botText("main", c.main || {}), ...Object.entries(c.bots || {}).map(([n, b]) => botText(n, b))];
 function saveBots(c) { try { compileRouting(c); } catch (err) { die("BAD_LISTEN_CONFIG", err.message); } saveConf(c); console.log(botLines(c).join("\n"));
   if (!c.approvals && [c.main || {}, ...Object.values(c.bots || {})].some((b) => [].concat(b.only || []).some((r) => (r.events || []).includes("approvals")))) console.log('Note: approvals are sent only when they are turned on ("approvals": true in listen.json, or install --approvals).'); console.log("A running listener picks this up within a few seconds."); }
-const confOrDie = () => { const c = readJSON(CONF, null); if (!c) die("NO_LISTEN_CONFIG", `run setup first: node "${path.join(DIR, "t3listen")}" setup`); return c; };
+const confOrDie = () => { const c = readJSON(CONF, null); if (!c) die("NO_LISTEN_CONFIG", `run setup first: ${listenCmd("setup")}`); return c; };
 async function botsCmd() { console.log(botLines(confOrDie()).join("\n")); }
 async function botCmd() { // bot add <name> [--project p]... [--events a,b] (URL and key on stdin) | bot remove <name>
   const sub = argv[1], name = argv[2], c = confOrDie(); c.bots = c.bots || {};
@@ -1493,5 +1512,6 @@ t3listen bot add <name> [--project p]... [--events a,b] [--everything] [--replac
 t3listen subscribe|unsubscribe <bot|main> [--project p]... [--events a,b]   change what a bot gets; events: questions, approvals, finished, cancelled, failed
 t3listen preview-finish --thread id|title   print the run-end event for a thread's latest ended run (sends nothing)
 t3listen install [--approvals] | uninstall | status   start at login (macOS LaunchAgent, Windows logon task, Linux systemd --user). T3_ALLOW_REMOTE=1 at install time is saved as --allow-remote`;
-if (require.main !== module) module.exports = { superviseLoop, RESTART_RESET_MS, watchConnection, windowsLauncherPath, windowsLauncherScript, windowsStartupScript, windowsTaskScript, watchdogTimeout, fetchWithTimeout, skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, staleClosing, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
-else ({ run: flag("--supervise") ? supervise : run, setup, test, bots: botsCmd, bot: botCmd, subscribe: () => subscribeCmd(false), unsubscribe: () => subscribeCmd(true), "preview-finish": previewFinish, install: async () => install(), uninstall: async () => uninstall(), status: async () => status() }[cmd] || (async () => console.log(USAGE)))().catch((e) => { console.error("error:", e.message); process.exit(1); });
+const HANDLERS = { run: flag("--supervise") ? supervise : run, setup, test, bots: botsCmd, bot: botCmd, subscribe: () => subscribeCmd(false), unsubscribe: () => subscribeCmd(true), "preview-finish": previewFinish, install: async () => install(), uninstall: async () => uninstall(), status: async () => status() };
+if (require.main !== module) module.exports = { superviseLoop, RESTART_RESET_MS, watchConnection, nodeVersionError, listenCmd, NODE22_CMDS, windowsLauncherPath, windowsLauncherScript, windowsStartupScript, windowsTaskScript, watchdogTimeout, fetchWithTimeout, skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, staleClosing, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
+else (async () => { if (NODE22_CMDS.has(cmd)) requireNode22(cmd); return (HANDLERS[cmd] || (async () => console.log(USAGE)))(); })().catch((e) => { console.error("error:", e.message); process.exit(1); });

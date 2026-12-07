@@ -4,6 +4,33 @@ const assert = require("node:assert/strict");
 const path = require("path");
 const l = require(path.join(__dirname, "..", "tools", "t3listen"));
 
+test("Node 22+ entry gate rejects Node 20 before install writes any launcher, and hints use t3node.py", () => {
+  const fs = require("node:fs"), os = require("node:os"), { spawnSync } = require("node:child_process");
+  const { copyTools } = require("./fake-t3");
+  assert.match(l.nodeVersionError("20.19.1", true, true, "install", "win32", "D:\\t3-tots"), /Node 22 or newer.*v20\.19\.1.*t3node\.py.*t3listen install/);
+  assert.equal(l.nodeVersionError("22.0.0", true, true, "install"), null);
+  assert.match(l.listenCmd("setup", "win32", "D:\\t3-tots"), /py -3 "D:\\t3-tots\\t3node\.py" t3listen setup/);
+  assert.match(l.listenCmd("test", "linux", "/opt/t3-tots"), /python3 "\/opt\/t3-tots\/t3node\.py" t3listen test/);
+  const src = fs.readFileSync(path.join(__dirname, "..", "tools", "t3listen"), "utf8");
+  assert.doesNotMatch(src, /node\s+"[^"]*t3listen"/, "prompts must not tell users to invoke bare node ...t3listen");
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3listen-oldnode-"));
+  const stub = path.join(tmp, "fake-node20.js");
+  try {
+    copyTools(tmp);
+    fs.writeFileSync(path.join(tmp, "listen.json"), JSON.stringify({ url: "https://example.com/hook", headers: {}, machine: "m" }));
+    fs.writeFileSync(stub, 'Object.defineProperty(process.versions, "node", { value: "20.19.1" }); Object.defineProperty(process, "version", { value: "v20.19.1" });\n');
+    for (const sub of [["install"], ["setup"], ["run", "--dry-run"], ["test", "--dry-run"], ["preview-finish", "--dry-run", "--thread", "t1"]]) {
+      const r = spawnSync(process.execPath, ["-r", stub, path.join(tmp, "t3listen"), ...sub], { encoding: "utf8", windowsHide: true });
+      assert.equal(r.status, 1, `expected NODE_TOO_OLD for ${sub.join(" ")}, got: ${r.stdout + r.stderr}`);
+      assert.match(r.stderr, /NODE_TOO_OLD/, sub.join(" "));
+      assert.match(r.stderr, /t3node\.py/, sub.join(" "));
+      assert.doesNotMatch(r.stderr, /node\s+"[^"]*t3listen"/, sub.join(" "));
+    }
+    assert.equal(fs.existsSync(l.windowsLauncherPath(tmp)), false, "install under Node 20 must not write t3listen-hidden.vbs");
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
 test("Windows logon task uses GUI wscript.exe launcher and retains scheduler recovery", () => {
   const node = "D:\\Node 22\\node.exe", dir = "D:\\T3 Tools";
   const script = l.windowsTaskScript(dir, "Example listener", "C:\\Windows");
