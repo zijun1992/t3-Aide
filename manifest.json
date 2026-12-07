@@ -1,8 +1,8 @@
 {
  "name": "t3-tots",
- "version": "v1.5.2-aide.2",
+ "version": "v1.5.2-aide.3",
  "repo": "https://github.com/zijun1992/t3-Aide",
- "raw_base": "https://raw.githubusercontent.com/zijun1992/t3-Aide/v1.5.2-aide.2/",
+ "raw_base": "https://raw.githubusercontent.com/zijun1992/t3-Aide/v1.5.2-aide.3/",
  "requires": {
   "python": ">=3.8",
   "node": ">=22 (t3ctl, t3listen), >=18 (export.js, survey.js)"
@@ -306,7 +306,7 @@
    "dest": "t3-getting-started/SKILL.md",
    "kind": "skill",
    "bytes": 16758,
-   "sha256": "60856bc79209a20831249e39223149f30858f2ae87999251066f5477e45691aa"
+   "sha256": "3d1ef75e3c3f0b8a0a354fa119cb8f1ddf3e3b3382e4c9f20a3768a6ebe6149c"
   },
   {
    "path": "skills/t3-handoff/SKILL.md",
@@ -320,7 +320,7 @@
    "dest": "t3-install-tools/SKILL.md",
    "kind": "skill",
    "bytes": 67041,
-   "sha256": "31048a0ddf27b6a7b2a75b753f1063f3bb467bb8decbed56ce793322fa3156c2"
+   "sha256": "bcd8abd1999c2bc9f92f496a9a6814096613ecd3979b739faf8eb8fac3dfa776"
   },
   {
    "path": "skills/t3-new-thread/SKILL.md",
