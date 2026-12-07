@@ -4,7 +4,7 @@
 // projects listed in autoresume.json, or in threads T3 Tots started, get T3's "Resume at reset" armed, see autoResumeSet),
 // by POSTing JSON to the webhook in listen.json. No polling: it follows T3's live event stream. Needs Node 22+.
 // The webhook URL and headers live only in listen.json next to this script and are never printed.
-const fs = require("fs"), path = require("path"), os = require("os"), crypto = require("crypto"), cp = require("child_process"), vm = require("vm");
+const fs = require("fs"), path = require("path"), os = require("os"), crypto = require("crypto"), cp = require("child_process"), vm = require("vm"), net = require("net");
 const { pickThread, idLike, lookupThread } = (() => { try { return require("./thread-match"); } catch (e) { // same rules as t3ctl; see tools/thread-match.js
   if (e.code !== "MODULE_NOT_FOUND") throw e;
   console.error("TOOLS_INCOMPLETE: thread-match.js must be next to t3listen. Reinstall the tools (t3-install-tools)."); process.exit(1);
@@ -181,9 +181,30 @@ function t3Dir() {
   const base = path.join(HOME, ".t3");
   return ["userdata", "dev"].map((d) => path.join(base, d)).find((d) => fs.existsSync(path.join(d, "server-runtime.json"))) || path.join(base, "userdata");
 }
+// server-runtime.json is untrusted input. The bearer token travels over plain HTTP, so only loopback is accepted
+// unless the user explicitly opts in to a remote host.
+const runtimeInt = (v) => (Number.isInteger(v) ? v : typeof v === "string" && /^\d+$/.test(v) ? +v : NaN);
+function canonicalHost(h) { // URL parsing accepts LOCALHOST and expanded IPv6; compare the normalized form, not the raw string
+  h = String(h).toLowerCase();
+  if (h === "localhost") return h;
+  if (net.isIP(h) === 6) { try { return new URL(`http://[${h}]`).hostname.replace(/^\[|\]$/g, ""); } catch {} }
+  return h;
+}
+function runtimeBase(rt) {
+  const port = runtimeInt(rt.port);
+  if (!(port >= 1 && port <= 65535)) die("BAD_RUNTIME", "server-runtime.json has no usable port; start T3 Code again.");
+  if (rt.pid !== undefined) { const pid = runtimeInt(rt.pid); if (!(pid >= 1 && pid <= 2 ** 31 - 1)) die("BAD_RUNTIME", "server-runtime.json has an unusable pid; start T3 Code again."); }
+  let h = rt.host === undefined || rt.host === null || rt.host === "" ? "127.0.0.1" : rt.host;
+  if (typeof h !== "string" || h.length > 64 || !/^[A-Za-z0-9.:-]+$/.test(h)) die("BAD_RUNTIME", "server-runtime.json has an unusable host; start T3 Code again.");
+  if (h === "0.0.0.0" || h === "::") h = "127.0.0.1";
+  h = canonicalHost(h);
+  const loopback = h === "localhost" || h === "::1" || (net.isIP(h) === 4 && h.startsWith("127."));
+  if (!loopback && process.env.T3_ALLOW_REMOTE !== "1" && !flag("--allow-remote")) die("T3_REMOTE_HOST", "server-runtime.json names a non-loopback host, and t3listen sends a bearer token over plain HTTP. Use a local T3 Code, or set T3_ALLOW_REMOTE=1 only on a trusted network.");
+  return `http://${h.includes(":") ? `[${h}]` : h}:${port}`;
+}
 function endpoint() {
   const rt = readJSON(path.join(t3Dir(), "server-runtime.json"), null); if (!rt) return null;
-  const h = rt.host; const base = `http://${!h || h === "0.0.0.0" || h === "::" ? "127.0.0.1" : h.includes(":") ? `[${h}]` : h}:${rt.port}`;
+  const base = runtimeBase(rt);
   let token = ""; try { token = fs.readFileSync(path.join(DIR, "token"), "utf8").trim(); } catch {}
   return { base, H: { Authorization: "Bearer " + token, "x-t3-orchestration-protocol": "2" }, token };
 }
@@ -1032,11 +1053,20 @@ function stableNode(execPath, exists = fs.existsSync) {
   const m = /^(.*)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/.exec(execPath), link = m && `${m[1]}/opt/${m[2]}/bin/node`;
   return link && exists(link) ? link : execPath;
 }
+const AUTOSTART_ENV = ["T3_HOME", "T3CODE_HOME", "T3_ALLOW_REMOTE"];
+const autostartEnv = () => Object.fromEntries(AUTOSTART_ENV.filter((k) => process.env[k] && (k !== "T3_ALLOW_REMOTE" || process.env[k] === "1")).map((k) => [k, process.env[k]]));
+// Login launchers on every OS run this argv. Windows Task Scheduler and the Startup shortcut have no environment
+// block, so an explicit T3_ALLOW_REMOTE=1 is saved as --allow-remote instead of being dropped at the next logon.
+function installArgs(self = SELF, extraArgs = extra, env = process.env) {
+  const args = [self, "run", "--log", ...extraArgs];
+  if (env.T3_ALLOW_REMOTE === "1" && !args.includes("--allow-remote")) args.push("--allow-remote");
+  return args;
+}
 function install() {
   if (!fs.existsSync(CONF) && !extra.includes("--dry-run")) die("NO_LISTEN_CONFIG", `run setup first: node "${SELF}" setup`);
-  const node = stableNode(process.execPath), args = [SELF, "run", "--log", ...extra];
+  const node = stableNode(process.execPath), args = installArgs();
   if (process.platform === "darwin") {
-    const env = ["T3_HOME", "T3CODE_HOME"].filter((k) => process.env[k]).map((k) => `<key>${k}</key><string>${xml(process.env[k])}</string>`).join("");
+    const env = Object.entries(autostartEnv()).map(([k, v]) => `<key>${k}</key><string>${xml(v)}</string>`).join("");
     const plist = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n<key>Label</key><string>${LABEL}</string>\n<key>ProgramArguments</key><array>${[node, ...args].map((a) => `<string>${xml(a)}</string>`).join("")}</array>\n<key>WorkingDirectory</key><string>${xml(DIR)}</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>ThrottleInterval</key><integer>30</integer>\n<key>ProcessType</key><string>Background</string>\n<key>StandardErrorPath</key><string>${xml(path.join(DIR, "listen.err.log"))}</string>\n${env ? `<key>EnvironmentVariables</key><dict>${env}</dict>\n` : ""}</dict></plist>\n`;
     fs.mkdirSync(path.dirname(plistPath()), { recursive: true }); fs.writeFileSync(plistPath(), plist);
     const dom = `gui/${process.getuid()}`; tryRun("launchctl", ["bootout", `${dom}/${LABEL}`]);
@@ -1053,7 +1083,7 @@ function install() {
     ps(`$w=New-Object -ComObject WScript.Shell; $l=$w.CreateShortcut(${psq(startupLnk())}); $l.TargetPath=${psq(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "conhost.exe"))}; $l.Arguments=${psq(["--headless", node, ...args].map((a) => `"${a}"`).join(" "))}; $l.WorkingDirectory=${psq(DIR)}; $l.WindowStyle=7; $l.Save(); Start-Process -WindowStyle Hidden -FilePath $l.TargetPath -ArgumentList $l.Arguments -WorkingDirectory ${psq(DIR)}`);
     installedLine(`installed: Startup shortcut "${startupLnk()}" (Task Scheduler said: ${r.out.trim().split("\n")[0].slice(0, 160)}); log ${LOG}`);
   } else {
-    const unit = systemdUnit(node, args, DIR, Object.fromEntries(["T3_HOME", "T3CODE_HOME"].filter((k) => process.env[k]).map((k) => [k, process.env[k]])));
+    const unit = systemdUnit(node, args, DIR, autostartEnv());
     fs.mkdirSync(path.dirname(unitPath()), { recursive: true }); fs.writeFileSync(unitPath(), unit);
     sh("systemctl", ["--user", "daemon-reload"]); sh("systemctl", ["--user", "enable", "--now", unitName()]); tryRun("systemctl", ["--user", "restart", unitName()]);
     installedLine(`installed: systemd user unit ${unitPath()} (log ${LOG})`);
@@ -1213,13 +1243,13 @@ async function previewFinish() { // print the run-end event the listener would s
   console.log("PREVIEW payload (not sent) " + JSON.stringify(e, null, 1));
 }
 
-const USAGE = `t3listen [run] [--dry-run] [--once [--timeout s]] [--approvals] [--log] [--verbose]   follow T3 and POST question events to the webhook
+const USAGE = `t3listen [run] [--dry-run] [--once [--timeout s]] [--approvals] [--log] [--verbose] [--allow-remote]   follow T3 and POST question events to the webhook
 t3listen setup [--machine name]   read the webhook URL (line 1) and 'Name: value' header lines from stdin into listen.json (private)
 t3listen test [--dry-run] [--bot name]   send one test event to the main bot's webhook, or to one bot's
 t3listen bots                     list the bots and what each gets
 t3listen bot add <name> [--project p]... [--events a,b] [--everything] [--replace] | bot remove <name>   add a bot (its webhook URL and key are read from stdin, like setup) or remove one
 t3listen subscribe|unsubscribe <bot|main> [--project p]... [--events a,b]   change what a bot gets; events: questions, approvals, finished, cancelled, failed
 t3listen preview-finish --thread id|title   print the run-end event for a thread's latest ended run (sends nothing)
-t3listen install [--approvals] | uninstall | status   start at login (macOS LaunchAgent, Windows logon task, Linux systemd --user)`;
-if (require.main !== module) module.exports = { skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent };
+t3listen install [--approvals] | uninstall | status   start at login (macOS LaunchAgent, Windows logon task, Linux systemd --user). T3_ALLOW_REMOTE=1 at install time is saved as --allow-remote`;
+if (require.main !== module) module.exports = { skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
 else ({ run, setup, test, bots: botsCmd, bot: botCmd, subscribe: () => subscribeCmd(false), unsubscribe: () => subscribeCmd(true), "preview-finish": previewFinish, install: async () => install(), uninstall: async () => uninstall(), status: async () => status() }[cmd] || (async () => console.log(USAGE)))().catch((e) => { console.error("error:", e.message); process.exit(1); });

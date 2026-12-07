@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // t3ctl - tiny client for the local T3 Code server (T3 Tots). Needs Node 22+.
 // Token: the `token` file next to this script (never printed). T3 data: T3CODE_HOME (default ~/.t3) + /userdata.
-const fs = require("fs"), path = require("path"), os = require("os"), crypto = require("crypto");
+const fs = require("fs"), path = require("path"), os = require("os"), crypto = require("crypto"), net = require("net");
 const { pickThread, lookupThread } = (() => { try { return require("./thread-match"); } catch (e) { // same rules as t3listen; see tools/thread-match.js
   if (e.code !== "MODULE_NOT_FOUND") throw e;
   console.error("TOOLS_INCOMPLETE: thread-match.js must be next to t3ctl. Reinstall the tools (t3-install-tools)."); process.exit(1);
@@ -25,12 +25,33 @@ function t3Dir() { // same for stable and Nightly; T3_HOME may point at the base
   return ["userdata", "dev"].map((d) => path.join(base, d)).find((d) => fs.existsSync(path.join(d, "server-runtime.json"))) || path.join(base, "userdata");
 }
 let BASE = "", H = {};
+// server-runtime.json is untrusted input. The bearer token travels over plain HTTP, so only loopback is accepted
+// unless the user explicitly opts in to a remote host.
+const runtimeInt = (v) => (Number.isInteger(v) ? v : typeof v === "string" && /^\d+$/.test(v) ? +v : NaN);
+function canonicalHost(h) { // URL parsing accepts LOCALHOST and expanded IPv6; compare the normalized form, not the raw string
+  h = String(h).toLowerCase();
+  if (h === "localhost") return h;
+  if (net.isIP(h) === 6) { try { return new URL(`http://[${h}]`).hostname.replace(/^\[|\]$/g, ""); } catch {} }
+  return h;
+}
+function runtimeBase(rt) {
+  const port = runtimeInt(rt.port);
+  if (!(port >= 1 && port <= 65535)) die("BAD_RUNTIME", "server-runtime.json has no usable port; start T3 Code again.");
+  if (rt.pid !== undefined) { const pid = runtimeInt(rt.pid); if (!(pid >= 1 && pid <= 2 ** 31 - 1)) die("BAD_RUNTIME", "server-runtime.json has an unusable pid; start T3 Code again."); }
+  let h = rt.host === undefined || rt.host === null || rt.host === "" ? "127.0.0.1" : rt.host;
+  if (typeof h !== "string" || h.length > 64 || !/^[A-Za-z0-9.:-]+$/.test(h)) die("BAD_RUNTIME", "server-runtime.json has an unusable host; start T3 Code again.");
+  if (h === "0.0.0.0" || h === "::") h = "127.0.0.1";
+  h = canonicalHost(h);
+  const loopback = h === "localhost" || h === "::1" || (net.isIP(h) === 4 && h.startsWith("127."));
+  if (!loopback && process.env.T3_ALLOW_REMOTE !== "1") die("T3_REMOTE_HOST", "server-runtime.json names a non-loopback host, and t3ctl sends a bearer token over plain HTTP. Use a local T3 Code, or set T3_ALLOW_REMOTE=1 only on a trusted network.");
+  return `http://${h.includes(":") ? `[${h}]` : h}:${port}`;
+}
 function init() {
   if (+process.versions.node.split(".")[0] < 22 || typeof WebSocket === "undefined" || typeof fetch === "undefined")
     die("NODE_TOO_OLD", `t3ctl needs Node 22 or newer (found ${process.version}). Install the current LTS from https://nodejs.org`);
   let rt; try { rt = JSON.parse(fs.readFileSync(path.join(t3Dir(), "server-runtime.json"), "utf8")); }
   catch { die("T3_NOT_RUNNING", "T3 Code isn't running on this computer (no server-runtime.json). Open T3 Code and try again."); }
-  const h = rt.host; BASE = `http://${!h || h === "0.0.0.0" || h === "::" ? "127.0.0.1" : h.includes(":") ? `[${h}]` : h}:${rt.port}`;
+  BASE = runtimeBase(rt);
   let token = ""; try { token = fs.readFileSync(path.join(__dirname, "token"), "utf8").trim(); } catch {}
   if (!token) die("NO_TOKEN", "no `token` file next to t3ctl yet. Ask T3 Tots to issue one (setup step), then retry.");
   H = { Authorization: "Bearer " + token, "x-t3-orchestration-protocol": "2" };
@@ -740,5 +761,5 @@ const main = async () => {
     for (const e of out) console.log(`${e.kind}  "${e.title}"  ${e.text}`); }
   else console.log("t3ctl record --started threadId   (after starting a thread through T3's MCP)\nt3ctl projects | models | threads [--project p] [--main] [--limit n] | new --project p --prompt t [--title x] [--model m --effort e] [--runtime approval-required/auto-accept-edits/auto/full-access] [--mode plan] [--worktree base-branch] [--wait [--timeout seconds]] | send --thread id|title --prompt t [--wait [--timeout seconds]] [--queue] | queue --thread t [--steer runId|all | --cancel runId|all] | read --thread id|title [--last N] | settle|unsettle --thread t | archive|unarchive --thread t | rename --thread t --title x | interrupt --thread t [--hold] | status --thread t [--json] | pending --thread t [--json] | answer --thread t [--request id] (--pick label | --text txt | --answers json | --decision accept|decline|... [--user-approved] [--redirect]) | diff --thread t | files --thread t [--last-turn] [--copy no] [--include path,path] | limits [--json] | snooze --thread t --until +2h|HH:MM|ISO | unsnooze --thread t | queue --thread t (--resume | --edit runId --text x | --move runId [--before runId|end | --first]) | model --thread t [--model m] [--effort e] [--provider p] | search --query q [--limit n] | tasks [--upsert ... [--prompt-file f] | --enable id | --disable id | --run id | --delete id --yes] | prs --project p [--state open] | pr --thread t [--number n] [--all] | pr --project p --repo o/r --number n | fork --thread t [--run runId] [--title x] | stop --thread t | subtasks --thread t [--all] | subagent-stop --thread t --subagent id | resume-at-reset --thread t [--cancel] | snooze-until-reset --thread t [--cancel] | watch --thread a[,b] [--state file] [--stall-min 20] [--json] | new/send ... --attach img1.png,img2.jpg | new/send ... --prompt-file p.md | send ... --no-verify | skills [list] [--from dir] [--to dir] | skills install --to dir [--from dir] [--only a,b] [--dry-run] [--force]");
 };
-if (require.main !== module) module.exports = { addStarted, startedIds, WRITE_TAGS, READ_CMDS, oneById, skillHash, args, missingValue, pickThread, pickProject, outPath, insideProject, modelSel, workspaceOf, sensitivePath, sensitiveName, SENSITIVE_NAME, isMainThread, limitLine, localT, tzName, isSettled, threadLine, decodeText, approvalAllowed, redirectText, deliveryOf, stallHint, watchSnap, watchDiff, pendingOf, requestInfo, parseWhen, parseEvery, buildAnswer, matchOption };
+if (require.main !== module) module.exports = { addStarted, startedIds, WRITE_TAGS, READ_CMDS, oneById, skillHash, args, missingValue, pickThread, pickProject, outPath, insideProject, modelSel, workspaceOf, sensitivePath, sensitiveName, SENSITIVE_NAME, isMainThread, limitLine, localT, tzName, isSettled, threadLine, decodeText, approvalAllowed, redirectText, deliveryOf, stallHint, watchSnap, watchDiff, pendingOf, requestInfo, parseWhen, parseEvery, buildAnswer, matchOption, runtimeBase };
 else main().catch((e) => { const m = String(e.message).match(/"message":"([^"]{3,300})"/); const msg = m && /^\[\{"_tag":"Fail"/.test(e.message) ? m[1] : e.message; console.error(/^[A-Z][A-Z0-9_]{3,}[: (]/.test(msg) ? msg : `error: ${msg}`); writeState(); process.exit(1); });
