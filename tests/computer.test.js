@@ -296,3 +296,19 @@ test("a corrupt skill in the release blocks tool updates too", t => {
   assert.match(run("update").out, /HASH_MISMATCH/);
   assert.equal(read(path.join(tools, "VERSION")), "v1.0.0\n");
 });
+
+test("computer check and update accept -aide.N fork release versions", t => {
+  const { run, source, tools } = fixture(t);
+  const mf = path.join(source, "manifest.json");
+  const m = JSON.parse(read(mf));
+  m.version = "v1.6.1-aide.1";
+  write(mf, JSON.stringify(m));
+  write(path.join(source, "VERSION"), "v1.6.1-aide.1\n");
+  const check = run("check");
+  assert.equal(check.code, 2, check.out);
+  assert.match(check.out, /^UPDATE_REQUIRED v1\.6\.1-aide\.1/m);
+  const upd = run("update");
+  assert.equal(upd.code, 0, upd.out);
+  assert.match(upd.out, /^VERIFIED v1\.6\.1-aide\.1/m);
+  assert.equal(read(path.join(tools, "VERSION")), "v1.6.1-aide.1\n");
+});

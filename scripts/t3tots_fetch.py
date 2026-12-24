@@ -34,7 +34,7 @@ PINNED = {
  "tools/t3q.py": ["t3q.py", "7b139a42674d806ffde9e449aabac091a48dd26964f6b9799b9076d804f53877"],
  "tools/t3node.py": ["t3node.py", "8207b414f1a59b16339521d5b803f7878b5555c1593750b1703e18e5f6893589"],
  "tools/thread-match.js": ["thread-match.js", "832611b585695ee3c48f26672f6d04b4f7393a4e8980e1da97a04924ca28057d"],
- "tools/t3ctl": ["t3ctl", "6ed0027780e80d8a34e37a0cac1451729fffa30f87f42a1910eae641b7e345dd"],
+ "tools/t3ctl": ["t3ctl", "91601f74e518257ae5f9d212cb230e3a7cf8dd1b0dd3dbeba29eb31934141c95"],
  "tools/windows/t3ctl.cmd": ["t3ctl.cmd", "0b832b6954715dfa936df97d5df024d022e1684f07a044091ff635bd5ecef21e"],
  "tools/t3listen": ["t3listen", "a0ec40d309458e467553e0b32dbd32ca30d7d11bb72f5e654bf469449bc7766c"],
  "tools/windows/t3listen.cmd": ["t3listen.cmd", "ac2e21eef38832ce2330292c565c405d9c0442a03f6a8456245b5742a624e786"],
