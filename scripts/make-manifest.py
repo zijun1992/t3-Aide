@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Regenerate tool pins and manifest.json from the files in this repo.
+"""Rewrite manifest.json from the files in this repo, after moving the release pins to VERSION and the current hashes.
 
 Usage: python3 scripts/make-manifest.py [--check]
 The version comes from VERSION. Tools are listed in TOOLS below; every file under skills/<name>/ is added.
---check writes nothing and exits 1 if the pins or manifest are out of date.
+--check writes nothing and exits 1 if manifest.json or a pin is out of date.
+Pins: the tool hashes in scripts/t3tots_fetch.py, then that file's own hash in the t3-install-tools skill,
+and the version in the t3-getting-started links.
 
-Each entry: path (in the repo), dest (where it goes), kind (tool or skill), bytes, sha256.
+Each entry: path (in the repo), dest (where it goes), kind (tool, skill or fetcher), bytes, sha256.
 Tools also have targets (which computers get them) and purpose. A tool's dest is relative to the
 tools folder, which stays flat: tools/windows/ and tools/macos/ files sit next to t3ctl when installed.
 A skill's dest is relative to the agent's skills folder (see `t3ctl skills`).
@@ -14,11 +16,11 @@ import hashlib, json, pathlib, re, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REPO = "zijun1992/t3-Aide"
+FETCHER = "scripts/t3tots_fetch.py"
 SAFE_REL = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 
 
 def safe_rel(value, what):
-    """A manifest path is written to disk and can be interpolated into a shell command: allow only a plain relative path."""
     if (not isinstance(value, str) or not value or len(value) > 240 or "\\" in value or value.startswith("/")
             or any(part in ("", ".", "..") for part in value.split("/")) or not SAFE_REL.fullmatch(value)):
         raise SystemExit(f"BAD_MANIFEST: unsafe {what} {value!r}")
@@ -28,8 +30,6 @@ TOOLS = [  # repo path, installed path, targets, purpose
     ("tools/t3q.py", "t3q.py", ALL, "read-only T3 database queries"),
     ("tools/t3node.py", "t3node.py", ALL, "launch Node tools with the locally configured Node 22+ executable"),
     ("tools/thread-match.js", "thread-match.js", ALL, "shared thread lookup for t3ctl and t3listen"),
-    ("tools/redact.js", "redact.js", ALL, "shared output redaction for t3ctl, t3listen, export.js and survey.js"),
-    ("tools/private-file.js", "private-file.js", ALL, "private atomic writes for t3ctl and t3listen state, logs, prompts and copies"),
     ("tools/t3ctl", "t3ctl", ALL, "T3 local API client and skills installer (Node 22+)"),
     ("tools/windows/t3ctl.cmd", "t3ctl.cmd", ["windows", "box"], "Windows wrapper for t3ctl"),
     ("tools/t3listen", "t3listen", ALL, "pushes T3 questions (open and close) and thread finish, fail and cancel events to your webhook (Node 22+, optional)"),
@@ -40,8 +40,8 @@ TOOLS = [  # repo path, installed path, targets, purpose
     *[(f"tools/macos/ui-{n}.applescript", f"ui-{n}.applescript", ["macos", "box"], "macOS UI fallback helper")
       for n in ("dump", "menuitem", "model", "press", "type")],
     ("tools/cleanup/scan.py", "cleanup/scan.py", ALL, "read-only disk scan"),
-    ("tools/cleanup/make_report.py", "cleanup/make_report.py", ["box"], "cleanup report builder"),
-    ("tools/report/report.py", "report/report.py", ["box"], "project report builder"),
+    ("tools/cleanup/make_report.py", "cleanup/make_report.py", ALL, "cleanup report builder"),
+    ("tools/report/report.py", "report/report.py", ALL, "project report builder"),
 ]
 
 
@@ -63,62 +63,73 @@ def entry(path, dest, kind, **extra):
     return {"path": path, "dest": dest, "kind": kind, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), **extra}
 
 
-def build(version, files):
+def pinned_files(version):
+    fetcher, skill = ROOT / FETCHER, ROOT / "skills" / "t3-install-tools" / "SKILL.md"
+    rows = ",\n".join(f' "{p}": ["{d}", "{hashlib.sha256((ROOT / p).read_bytes()).hexdigest()}"]' for p, d, *_ in TOOLS)
+    code = fetcher.read_bytes().decode("utf-8")
+    code = replace_one(rf'(?<=REPO = "{re.escape(REPO)}"; )PIN = "[^"]*"', f'PIN = "{version}"', code, FETCHER)
+    code = replace_one(r"PINNED = \{\n.*?\n\}", "PINNED = {\n" + rows + "\n}", code, FETCHER)
+    pinned = {fetcher: code.encode("utf-8")}
+    if skill.exists():
+        text = skill.read_bytes().decode("utf-8")
+        text = replace_one(r"pins release `v[0-9][^`]*`", f"pins release `{version}`", text, "t3-install-tools")
+        text = replace_one(rf"h=[0-9a-f]{{64}}; u=https://raw\.githubusercontent\.com/{re.escape(REPO)}/v[0-9][^/\s]*/",
+                           f"h={hashlib.sha256(pinned[fetcher]).hexdigest()}; u=https://raw.githubusercontent.com/{REPO}/{version}/", text, "t3-install-tools")
+        pinned[skill] = text.encode("utf-8")
+    started = ROOT / "skills" / "t3-getting-started" / "SKILL.md"
+    if started.exists():
+        text = started.read_bytes().decode("utf-8")
+        for before, after in ((f"{REPO}/", "/AGENTS.md"), (r"t3-install-tools pins (`", "`)"), (f"{REPO}/", "/assets/avatar.png \\")):
+            text = replace_one(re.escape(before) + r"v[0-9][^`/\s]*" + re.escape(after), before + version + after, text, "t3-getting-started")
+        pinned[started] = text.encode("utf-8")
+    return pinned
+
+
+def replace_one(pattern, new, text, where):
+    text, n = re.subn(pattern, lambda _: new, text, flags=re.S)
+    if n != 1: raise SystemExit(f"BAD_PIN: expected one {pattern} in {where}, found {n}")
+    return text
+
+
+def build(version):
+    files = [entry(p, d, "tool", targets=t, purpose=why) for p, d, t, why in TOOLS]
+    files.append(entry(FETCHER, "t3tots_fetch.py", "fetcher"))
     shipped = {p for p, *_ in TOOLS}
     loose = sorted(set(repo_files("tools")) - shipped)
     if loose: raise SystemExit("UNLISTED_TOOL: add these to TOOLS in scripts/make-manifest.py: " + ", ".join(loose))
-    for d in sorted(p for p in (ROOT / "skills").iterdir() if p.is_dir()) if (ROOT / "skills").is_dir() else []:
-        for f in sorted(x for x in d.rglob("*") if x.is_file() and not x.name.startswith(".") and "__pycache__" not in x.parts):
-            rel = f.relative_to(ROOT).as_posix()
-            files.append(entry(rel, f.relative_to(ROOT / "skills").as_posix(), "skill"))
+    for rel in sorted(repo_files("skills")):
+        parts = pathlib.PurePosixPath(rel).parts
+        if len(parts) < 3 or parts[1].startswith(".") or parts[-1].startswith(".") or "__pycache__" in parts:
+            continue
+        files.append(entry(rel, "/".join(parts[1:]), "skill"))
+    seen_paths, seen_dests = set(), set()
+    for f in files:
+        if f["path"] in seen_paths: raise SystemExit(f"BAD_MANIFEST: duplicate path {f['path']}")
+        if f["dest"] in seen_dests: raise SystemExit(f"BAD_MANIFEST: duplicate dest {f['dest']}")
+        seen_paths.add(f["path"]); seen_dests.add(f["dest"])
+    for p, d, targets, _why in TOOLS:
+        if not targets or not set(targets) <= set(ALL): raise SystemExit(f"BAD_MANIFEST: tool {p} has no/unknown targets {targets}")
     return {"name": "t3-tots", "version": version, "repo": f"https://github.com/{REPO}",
             "raw_base": f"https://raw.githubusercontent.com/{REPO}/{version}/",
             "requires": {"python": ">=3.8", "node": ">=22 (t3ctl, t3listen), >=18 (export.js, survey.js)"},
             "files": files}
 
 
-def update_pins(version, files, check):
-    installer = ROOT / "skills/t3-install-tools/SKILL.md"
-    getting_started = ROOT / "skills/t3-getting-started/SKILL.md"
-    rows = ",\n".join(f' {json.dumps(f["path"])}: {json.dumps([f["dest"], f["sha256"]])}' for f in files)
-    changes = {
-        installer: [
-            (r'PIN = "[^"]+"', f'PIN = "{version}"'),
-            (r"pins release `[^`]+`", f"pins release `{version}`"),
-            (r"(?s)\bPINNED = \{\n.*?\n\}", "PINNED = {\n" + rows + "\n}"),
-        ],
-        getting_started: [
-            (r"(the one t3-install-tools pins \(`)[^`]+", rf"\g<1>{version}"),
-            (rf"(https://raw\.githubusercontent\.com/{REPO}/)[^/]+(/assets/avatar\.png \\)", rf"\g<1>{version}\2"),
-        ],
-    }
-    for file, rules in changes.items():
-        if not file.is_file():  # sync-skills can generate a manifest for a partial skill tree
-            continue
-        old = file.read_bytes().decode("utf-8")
-        new = old
-        for pattern, replacement in rules:
-            new, count = re.subn(pattern, replacement, new, count=1)
-            if not count:
-                raise SystemExit(f"PIN_MISSING: {file.relative_to(ROOT)}")
-        if new == old:
-            continue
-        if check:
-            raise SystemExit(f"PINS_STALE: {file.relative_to(ROOT)} (run: python3 scripts/make-manifest.py)")
-        file.write_bytes(new.encode("utf-8"))
-
-
 def main() -> int:
-    version = (ROOT / "VERSION").read_text().strip()
-    check = "--check" in sys.argv[1:]
-    files = [entry(p, d, "tool", targets=t, purpose=why) for p, d, t, why in TOOLS]
-    update_pins(version, files, check)
-    m = build(version, files)
+    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    m = build(version)
+    stale = {p: b for p, b in pinned_files(version).items() if p.read_bytes() != b}
+    if stale and "--check" in sys.argv[1:]:
+        print("PINS_STALE: " + ", ".join(p.relative_to(ROOT).as_posix() for p in stale) + " (run: python3 scripts/make-manifest.py)")
+        return 1
+    if stale:
+        for p, b in stale.items(): p.write_bytes(b)
+        m = build(version)
     new = json.dumps(m, indent=1, ensure_ascii=False) + "\n"
     path = ROOT / "manifest.json"
     old = path.read_bytes().decode("utf-8") if path.exists() else ""
     counts = f"{sum(f['kind'] == 'tool' for f in m['files'])} tool files, {len({f['dest'].split('/')[0] for f in m['files'] if f['kind'] == 'skill'})} skills, {version}"
-    if check:
+    if "--check" in sys.argv[1:]:
         if old != new:
             print("MANIFEST_STALE: manifest.json (run: python3 scripts/make-manifest.py)")
             return 1

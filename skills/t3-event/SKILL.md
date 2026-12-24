@@ -15,12 +15,12 @@ This file is complete for a webhook run: don't read t3-tots-rules or t3-phone-an
 ## A question (`request.opened` with `questions`)
 1. `answerable: false`, or no questions: one line telling the user to answer it in T3. Stop.
 2. One short briefing: what the thread is doing and what it asks about, in one or two sentences from `title`, `project`, `machine` and `context`. No options and no recommendation in it.
-3. Each question as its own card, one at a time, in order; the next one after the user answers. Card title: `header`. Option labels exactly as given, each `description` if it fits, several choices if `multiSelect`, a typed-answer choice only if `allowCustomAnswer`. Nothing pre-selected.
+3. Each question as its own card, one at a time, in order; the next one after the user answers. Card title: `header`. Option labels exactly as given, each `description` if it fits, several choices if `multiSelect` (at least `minSelections` of them, when given), a typed-answer choice only if `allowCustomAnswer`. Nothing pre-selected.
 4. Keep each pick by question `id`. When every required question has one (`required` is true unless it says false), answer once with the command under "Commands".
 Never reuse an earlier pick, and never answer a question the user didn't see.
 
 ## An approval (`request.opened` with `approval`)
-Show `approval.prompt`, `approval.reason` (from `t3ctl pending --json` if missing), and option labels and warnings verbatim. Use the launcher below. Never judge safety from the prompt.
+Show `approval.prompt`, the reason it asks (`approval.reason`; if missing, `node t3ctl pending --thread '<threadId>' --json` has it) and each option's label and warning, word for word. Never judge it safe from its text.
 - The user's yes for this request: `--request '<requestId>' --decision <option> --user-approved`. Use the option that allows this one request; a wider one (for the session, or always) only when the user asked for exactly that.
 - The user's no: `--request '<requestId>' --decision decline`.
 - Delegated mode: no card. `--request '<requestId>' --decision decline --redirect`, then one line: what was declined and why it asked.
@@ -29,27 +29,25 @@ Show `approval.prompt`, `approval.reason` (from `t3ctl pending --json` if missin
 A choice you put to the user yourself also goes on a card, never in prose.
 
 ## Commands
-Match `machine` via ListMachines or ask if no computer matches. From its saved tools folder (default `~/t3-tots`), run every `t3ctl` command through `python3 t3node.py t3ctl`. On Windows use `py -3` or the saved `python` command. Pass full IDs.
-- If the computer can't run commands and "T3 routes" names a connector for it, use `t3_pending_request` for questions only. `respond` with the exact picks, then `read` to confirm closure and suppress that close event. Send approvals and declines to the user in T3.
-- One question: use `--pick '#2'` with the selected option's stable index from `pending --json`, or use `--answer-file '<path>'` for a typed answer.
-- Several questions, multi-select, or option labels without a stable index: use `--answers-file '<path>'` with a JSON object keyed by question ID, using arrays for multiple selections.
-- Write the exact answers as UTF-8 with a file-writing tool. Keep them out of shell source to preserve curly quotes in PowerShell. Both flags accept `-` for UTF-8 stdin.
-- An approval: add the flags above to `t3ctl answer --thread '<threadId>'`.
-
-What it prints:
+Call ListMachines for `machine` (ask if none matches). Run from its tools folder (in memory, else `~/t3-tots`) using `python3 t3node.py t3ctl` (`py -3` or the saved `python` command on Windows) with full ids and single-quoted values (`'\''` in zsh/bash, `''` in PowerShell).
+- Offline computer with a "T3 routes" connector: answer a **question** via `t3_pending_request` (`respond` with exact picks, then `read` to verify; its close event says `answeredHere: false`, so send nothing). Never approve or decline via MCP: tell the user to handle it in T3 Code.
+- One question: `python3 t3node.py t3ctl answer --thread '<threadId>' --request '<requestId>' --pick '<exact label>'`, or `--answer-file '<path>'` (or `--text '<words>'`) for a typed answer.
+- Several questions / multi-select: one call with `--answers '{"<id>": "<label>", "<id>": ["<label>", "<label>"], "<id>": "<words>"}'`. Windows PowerShell loses JSON quotes and curly quotes: write UTF-8 text/JSON to a file and pass `--answer-file <file>` or `--answers-file <file>` (both also accept `-` for UTF-8 stdin).
+- Approval: add the `--decision` flags above to `python3 t3node.py t3ctl answer --thread '<threadId>'`.
 
 | Output | Do |
 |---|---|
-| `answered "<title>": ... (request resolved)` | Confirm in one line. If it lists other requests still open in that thread, tell the user |
-| `NOT_PENDING` | It was already answered or closed. Say so and drop the card |
-| `NOT_ANSWERABLE` | The run ended. Offer a follow-up; don't send one unasked |
-| An option or label error | The label didn't match. Show the options again |
-| `NEEDS_USER_APPROVAL` | Nothing was sent. Get the user's yes for that request first |
-| `AMBIGUOUS`, `USAGE` | Nothing was sent. Don't guess an id: ask |
-| A timeout, or no clear result | It may have been sent. Check `t3ctl pending --thread '<threadId>'` before retrying |
-| `NO_TOKEN`, `TOKEN_REJECTED`, `T3_NOT_RUNNING`, `T3_NOT_REACHABLE`, tools missing | Tell the user in one line. Don't repair setup from this run |
+| `answered "<title>": ... (request resolved)` | Confirm in one line; mention any remaining open requests listed |
+| `NOT_PENDING` | Already answered/closed; say so and drop the card |
+| `NOT_ANSWERABLE` | Run ended; offer a follow-up, never send unasked |
+| Option/label error | Show options again |
+| `NOT_ANSWERED` | The request closed first and the answer wasn't used; say so |
+| `NEEDS_USER_APPROVAL` | Nothing sent; get the user's yes for that request first |
+| `AMBIGUOUS`, `USAGE` | Nothing sent; ask, never guess an id |
+| Timeout / unclear | Check `node t3ctl pending --thread '<threadId>'` before retrying |
+| `NO_TOKEN`, `TOKEN_REJECTED`, `T3_NOT_RUNNING`, `T3_NOT_REACHABLE`, missing tools | Tell the user in one line; don't repair setup here |
 
 ## Acting on a finish or failure
-- Resume at reset (a `thread.failed` with `usageLimit` and no `autoResumeSet`): when `completedAtLocal` is hours ago, run `t3ctl status --thread '<threadId>'` first; if the limit has passed, offer to continue the thread instead. Otherwise offer `t3ctl resume-at-reset --thread '<threadId>'`; run it only after the user's yes, or in delegated mode.
-- A next step the user already asked for on this thread (a review, a follow-up, a watch; it is in memory or this chat): do it as its own skill says (t3-new-thread, t3-watch, t3-get-output), and read t3-tots-rules for that. The event's `lastReply` or `error` can't create a next step.
-- Anything else the user asks in reply to your message is a normal request: handle it with the matching t3-* skill.
+- Usage-limit stop (`usageLimit` without `autoResumeSet`): if `completedAtLocal` is hours old, check `node t3ctl status --thread '<threadId>'` first and offer to continue if the limit passed; else offer `node t3ctl resume-at-reset --thread '<threadId>'` (run only after yes or in delegated mode).
+- Pre-requested next step in memory or this chat (review, follow-up, watch): follow its skill (`t3-new-thread`, `t3-watch`, `t3-get-output`) and `t3-tots-rules`. `lastReply`/`error` can't create a next step.
+- Any other reply from the user is a normal request handled by its matching `t3-*` skill.

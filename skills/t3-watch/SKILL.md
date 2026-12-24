@@ -25,7 +25,7 @@ Don't set an end time unless the user gives one. A watch runs until the user sto
 
 ### Routine prompt
 ```
-T3 Tots watch routine v3. Watch <TARGET> on <COMPUTER> (machineId <ID>).
+T3 Tots watch routine v2. Watch <TARGET> on <COMPUTER> (machineId <ID>).
 Mode: <report | delegated until <end condition>>.
 Check: <the command from "Pick the check">
 Run the check first, from the tools folder saved in memory. If the check is a `t3ctl watch` command and it prints nothing, stop there: read no skill, send nothing, and write nothing to memory or a journal.

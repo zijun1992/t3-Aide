@@ -13,55 +13,72 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: ${{ matrix.os }}
+  node:
+    name: node (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
-      - uses: actions/setup-python@v5
+      - name: JS syntax and Node tests
+        shell: bash
+        run: |
+          for f in tools/t3ctl tools/t3listen tools/thread-match.js tools/export.js tools/survey.js; do node --check "$f"; done
+          node --test tests/*.test.js
+
+  python:
+    name: python (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
-      - name: Syntax
-        shell: bash
-        run: |
-          for f in tools/t3ctl tools/t3listen tools/thread-match.js tools/redact.js tools/private-file.js tools/export.js tools/survey.js; do node --check "$f"; done
-          python - <<'PY'
-          for f in ["tools/t3q.py", "tools/t3node.py", "tools/cleanup/scan.py", "tools/cleanup/make_report.py", "tools/report/report.py",
-                    "scripts/make-manifest.py", "scripts/scan-private.py", "scripts/sync-skills"]:
-              compile(open(f, encoding="utf-8").read(), f, "exec")
-          PY
-      - name: Node tests
-        shell: bash
-        run: node --test tests/*.test.js
-      - name: Python tests
-        shell: bash
-        run: |
-          python tests/install_test.py
-          python tests/scan_test.py
-          python tests/t3q_test.py
-      - name: Windows wrapper line endings
-        shell: bash
-        run: |
-          python - <<'PY'
-          import pathlib, sys
-          bad = [str(p) for p in sorted(pathlib.Path("tools/windows").glob("*.cmd"))
-                 if (d := p.read_bytes()).count(b"\n") != d.count(b"\r\n")]
-          if bad:
-              sys.exit("CRLF_REQUIRED: " + ", ".join(bad))
-          PY
-      - name: Public safety scan
+      - name: Python syntax, line endings, manifest and public safety
         shell: bash
         env:
           T3TOTS_NO_PRIVATE_WORDS: "1"
-        run: git ls-files -z | xargs -0 python scripts/scan-private.py --require-words
-      - name: Manifest matches the files
+        run: |
+          python - <<'PY'
+          import sys
+          for f in ["tools/t3q.py", "tools/t3node.py", "tools/cleanup/scan.py", "tools/cleanup/make_report.py", "tools/report/report.py",
+                    "scripts/make-manifest.py", "scripts/t3tots_fetch.py", "scripts/scan-private.py", "scripts/sync-skills"]:
+              compile(open(f, encoding="utf-8").read(), f, "exec")
+          for f in ["tools/windows/t3ctl.cmd", "tools/windows/t3listen.cmd"]:
+              d = open(f, "rb").read()
+              if d.count(b"\n") != d.count(b"\r\n"):
+                  sys.exit(f"{f} must use CRLF line endings")
+          PY
+          python scripts/make-manifest.py --check
+          git ls-files -z | xargs -0 python scripts/scan-private.py --require-words --redact-hits
+      - name: Python test suites (parallel)
         shell: bash
-        run: python scripts/make-manifest.py --check
+        run: |
+          python tests/install_test.py > /tmp/install.log 2>&1 &
+          p1=$!
+          python tests/scan_test.py > /tmp/scan.log 2>&1 &
+          p2=$!
+          python tests/t3q_test.py > /tmp/t3q.log 2>&1 &
+          p3=$!
+          rc=0
+          wait $p1 || rc=1
+          wait $p2 || rc=1
+          wait $p3 || rc=1
+          echo "=== install_test.py ==="; cat /tmp/install.log
+          echo "=== scan_test.py ==="; cat /tmp/scan.log
+          echo "=== t3q_test.py ==="; cat /tmp/t3q.log
+          exit $rc

@@ -36,29 +36,44 @@ def guess_drive(item, drives):
         return item["drive"]
     m = re.match(r"^([A-Za-z]:)", item.get("path", ""))
     names = [d["name"] for d in drives if d.get("machine", item.get("machine")) == item.get("machine")] or [d["name"] for d in drives]
-    if m and m.group(1).upper() in [n.upper() for n in names]:
-        return m.group(1).upper()
-    for n in names:  # unix mount prefixes
-        if n.startswith("/") and item.get("path", "").startswith(n.rstrip("/") + "/"):
+    if m:
+        want = m.group(1).upper()
+        for n in names:
+            if n.upper() == want:
+                return n
+    for n in sorted((n for n in names if n.startswith("/")), key=len, reverse=True):  # longest unix mount prefix first
+        if item.get("path", "").startswith(n.rstrip("/") + "/"):
             return n
     return names[0] if names else ""
 
 def main(src, out):
-    plan = json.load(open(src, encoding="utf-8"))
+    with open(src, encoding="utf-8") as f:
+        plan = json.load(f)
     drives = plan.get("drives", [])
+    entries = drives + plan["items"]
+    if any(not entry.get("machine") for entry in entries):
+        machine = plan.get("machine")
+        if not machine or any(entry.get("machine") and entry["machine"] != machine for entry in entries):
+            raise ValueError("Specify the machine for every drive and item in a multi-computer plan")
+        for entry in entries:
+            if not entry.get("machine"): entry["machine"] = machine
     ids = set()
     for it in plan["items"]:
+        it["id"] = re.sub(r"[\s|]+", "-", str(it["id"]).strip())
         assert it["id"] not in ids, "duplicate id " + it["id"]; ids.add(it["id"])
         assert it["risk"] in RISK, it["risk"]
         it.setdefault("action", "keep" if it["risk"] == "keep" else "delete")
+        it["action"] = re.sub(r"[\s|]+", "-", str(it["action"]).strip())
         it["drive"] = guess_drive(it, drives)
     for d in drives:
         d["reclaimable_bytes"] = sum(i["size_bytes"] for i in plan["items"]
-            if i["drive"] == d["name"] and i.get("machine") == d.get("machine", i.get("machine"))
+            if i["drive"] == d["name"] and i["machine"] == d["machine"]
             and i["risk"] != "keep" and i.get("status") != "done")
-    data = json.dumps(plan).replace("</", "<\\/")
-    page = TEMPLATE.replace("__TITLE__", html.escape(plan.get("title", "Cleanup plan"))).replace("__DATA__", data)
-    open(out, "w", encoding="utf-8").write(page)
+    data = json.dumps(plan).replace("<", "\\u003c").replace(">", "\\u003e")
+    title = html.escape(plan.get("title", "Cleanup plan"))
+    page = re.sub(r"__DATA__|__TITLE__", lambda m: data if m.group() == "__DATA__" else title, TEMPLATE)
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(page)
     print("wrote", out, len(plan["items"]), "items")
 
 TEMPLATE = r"""<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8">
@@ -116,12 +131,12 @@ textarea{width:100%;min-height:140px;background:var(--bg);color:var(--fg);border
 </main><div id="toast">Copied!</div>
 <script>
 const P=__DATA__;const RISK={"safe":["Safe","var(--safe)"],"probably-safe":["Probably safe","var(--prob)"],"ask":["Ask me first","var(--ask)"],"keep":["Keep","var(--keep)"]};
-const GB=b=>(b/1e9).toFixed(2);const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const GB=b=>(b/1e9).toFixed(2);const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const sel=new Set();let fRisk=new Set(Object.keys(RISK)),fMach=new Set(P.items.map(i=>i.machine)),desc=true;
 const pickable=i=>i.risk!=="keep"&&i.status!=="done";
 document.getElementById("ttl").textContent=P.title+" · "+P.date;
-document.getElementById("drives").innerHTML=(P.drives||[]).map(d=>{const t=d.total_bytes,u=d.used_bytes,r=Math.min(d.reclaimable_bytes||0,u);
-return `<div style="margin:8px 0"><b>${esc(d.machine)} ${esc(d.name)}</b> <span class="mut">${GB(u)} GB used of ${GB(t)} GB · ${GB(t-u)} GB free · up to ${GB(r)} GB could be freed</span>
+document.getElementById("drives").innerHTML=(P.drives||[]).map(d=>{const t=Math.max(Number(d.total_bytes)||0,1),u=Number(d.used_bytes)||0,r=Math.min(Number(d.reclaimable_bytes)||0,u);
+return `<div style="margin:8px 0"><b>${esc(d.machine)} ${esc(d.name)}</b> <span class="mut">${GB(u)} GB used of ${GB(d.total_bytes||0)} GB · ${GB((d.total_bytes||0)-u)} GB free · up to ${GB(r)} GB could be freed</span>
 <div class="bar"><div style="width:${(u-r)/t*100}%;background:var(--used)"></div><div style="width:${r/t*100}%;background:var(--safe)" title="could be freed"></div></div></div>`}).join("");
 document.getElementById("notes").innerHTML=(P.notes||[]).map(n=>"• "+esc(n)).join("<br>");
 const cats=[...new Set(P.items.map(i=>i.category))];
@@ -134,22 +149,22 @@ document.getElementById("rlegend").innerHTML=Object.values(RISK).map(r=>`<span><
 const fb=(el,vals,set,lab)=>{document.getElementById(el).innerHTML=vals.map(v=>`<button data-v="${esc(v)}" class="on">${esc(lab(v))}</button>`).join(" ");
 document.querySelectorAll("#"+el+" button").forEach(b=>b.onclick=()=>{const v=b.dataset.v;set.has(v)?set.delete(v):set.add(v);b.classList.toggle("on");render()})};
 fb("fr",Object.keys(RISK),fRisk,v=>RISK[v][0]);fb("fm",[...fMach],fMach,v=>v);
-function card(i){const[rl,rc]=RISK[i.risk];const done=i.status==="done";
+function card(i){const[rl,rc]=RISK[i.risk];const done=i.status==="done";const conf=Math.max(0,Math.min(100,Number(i.confidence)||0));
 return `<div class="card ${done?"done":""} ${i.risk==="keep"?"keep":""} ${sel.has(i.id)?"sel":""}" style="--c:${done?"var(--acc)":rc}">
 <input type="checkbox" data-id="${esc(i.id)}" ${sel.has(i.id)?"checked":""} ${pickable(i)?"":"disabled"} aria-label="pick ${esc(i.name)}">
 <div><span class="t">${esc(i.name)}</span>${done?'<span class="pill done">Done ✓</span>':`<span class="pill">${rl}</span>`}
 <div class="path">${esc(i.machine)} · ${esc(i.path)}</div></div>
-<div class="size">${GB(i.size_bytes)} GB<br><span class="meter" title="How sure I am">sure <i><b style="width:${i.confidence}%"></b></i>${i.confidence}%</span></div>
+<div class="size">${GB(i.size_bytes)} GB<br><span class="meter" title="How sure I am">sure <i><b style="width:${conf}%"></b></i>${conf}%</span></div>
 <div class="body"><p>${esc(i.what_it_is)}</p><p><span class="lab">Came from:</span> ${esc(i.where_from)}</p>
 <p><span class="lab">Know before deleting:</span> ${esc(i.what_to_know)}</p>
 ${i.command?`<details class="cmd"><summary>Show the command (${esc(i.action)})</summary><pre>${esc(i.command)}</pre></details>`:""}</div></div>`}
 function render(){const h=cats.map(c=>{let its=P.items.filter(i=>i.category===c&&fRisk.has(i.risk)&&fMach.has(i.machine));
 its.sort((a,b)=>desc?b.size_bytes-a.size_bytes:a.size_bytes-b.size_bytes);if(!its.length)return"";
 const open=document.querySelector(`details.sec[data-c="${CSS.escape(c)}"]`);const isOpen=open?open.open:true;
-return `<details class="sec" data-c="${esc(c)}" ${isOpen?"open":""}><summary>${esc(c)} <button class="sa" data-c="${esc(c)}">Select all safe</button><span class="sz">${GB(its.reduce((a,i)=>a+i.size_bytes,0))} GB · ${its.length} items</span></summary><div class="cards">${its.map(card).join("")}</div></details>`}).join("");
+return `<details class="sec" data-c="${esc(c)}" ${isOpen?"open":""}><summary>${esc(c)} ${fRisk.has("safe")?`<button class="sa" data-c="${esc(c)}">Select all safe</button>`:""}<span class="sz">${GB(its.reduce((a,i)=>a+i.size_bytes,0))} GB · ${its.length} items</span></summary><div class="cards">${its.map(card).join("")}</div></details>`}).join("");
 document.getElementById("secs").innerHTML=h;
-document.querySelectorAll(".card input").forEach(x=>x.onchange=()=>{x.checked?sel.add(x.dataset.id):sel.delete(x.dataset.id);render()});
-document.querySelectorAll(".sa").forEach(b=>b.onclick=e=>{e.preventDefault();P.items.filter(i=>i.category===b.dataset.c&&i.risk==="safe"&&pickable(i)&&fMach.has(i.machine)).forEach(i=>sel.add(i.id));render()});
+document.querySelectorAll(".card input").forEach(x=>x.onchange=()=>{x.checked?sel.add(x.dataset.id):sel.delete(x.dataset.id);x.closest(".card").classList.toggle("sel",x.checked);update()});
+document.querySelectorAll(".sa").forEach(b=>b.onclick=e=>{e.preventDefault();if(!fRisk.has("safe"))return;P.items.filter(i=>i.category===b.dataset.c&&i.risk==="safe"&&pickable(i)&&fMach.has(i.machine)).forEach(i=>sel.add(i.id));render()});
 update()}
 function picksText(){const its=P.items.filter(i=>sel.has(i.id));const tot=its.reduce((a,i)=>a+i.size_bytes,0);
 const ms=[...new Set(its.map(i=>i.machine))].join(" + ")||P.machine;

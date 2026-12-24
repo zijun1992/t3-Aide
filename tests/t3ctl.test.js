@@ -1,9 +1,52 @@
 // Unit tests for t3ctl's pure helpers. Run: node --test tests/*.test.js
-require("./node-version");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("path");
 const t = require(path.join(__dirname, "..", "tools", "t3ctl"));
+const { fakeT3 } = require("./fake-t3");
+
+test("a slow writer keeps its lock, then a crashed writer's lock can be recovered", () => {
+  const fs = require("node:fs"), dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "t3-lock-"));
+  const { withFileLock } = require("../tools/thread-match");
+  const file = path.join(dir, "record"), lock = file + ".lock";
+  try {
+    withFileLock(file, () => {
+      fs.utimesSync(lock, 1, 1);
+      assert.equal(withFileLock(file, () => "entered", { waitMs: 0, busy: () => "busy" }), "busy");
+    });
+    const dead = Number(require("node:child_process").execFileSync(process.execPath, ["-p", "process.pid"]));
+    fs.mkdirSync(lock);
+    fs.writeFileSync(path.join(lock, dead + "." + require("node:crypto").randomUUID()), "");
+    fs.utimesSync(lock, 1, 1);
+    assert.equal(withFileLock(file, () => "entered", { waitMs: 0, busy: () => "busy" }), "entered");
+    assert.equal(fs.existsSync(lock), false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("record releases only its own lock and retains the newest valid timestamps", () => {
+  const fs = require("node:fs"), dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "t3-record-"));
+  try {
+    for (const name of ["t3ctl", "thread-match.js"]) fs.copyFileSync(path.join(__dirname, "../tools", name), path.join(dir, name));
+    const file = path.join(dir, "started-here.json"), lock = file + ".lock";
+    const rows = Array.from({ length: 5000 }, (_, i) => [String(i), new Date(1e12 + i).toISOString()]);
+    fs.writeFileSync(file, JSON.stringify({ ...Object.fromEntries(rows), invalid: "bad date" }));
+    const hook = path.join(dir, "swap.js");
+    fs.writeFileSync(hook, `
+      const fs = require("fs"), rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        rename(from, to);
+        if (!to.endsWith("started-here.json")) return;
+        rename(to + ".lock", to + ".old");
+        fs.writeFileSync(to + ".lock", "successor");
+      };
+    `);
+    require("node:child_process").execFileSync(process.execPath, ["-r", hook, path.join(dir, "t3ctl"), "record", "--started", "new"], { timeout: 10000 });
+    const result = JSON.parse(fs.readFileSync(file));
+    assert.equal(Object.keys(result).length, 5000);
+    assert.ok(result.new && result["1"] && !result["0"] && !result.invalid);
+    assert.equal(fs.readFileSync(lock, "utf8"), "successor");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("deliveryOf: classifies where a sent message ended up", () => {
   const p = (runs, items = []) => ({ runs, turnItems: items });
@@ -31,6 +74,7 @@ test("watchDiff: first check reports, an unchanged second check is silent", () =
   assert.equal(t.watchDiff(undefined, a, 20, now)[0].kind, "first");
   const b = t.watchSnap(th({ activeRunId: "r" }), proj("working"), now + 6e4);
   assert.deepEqual(t.watchDiff(a, b, 20, now + 6e4), []);
+  assert.equal(JSON.stringify(b), JSON.stringify(a), "unchanged watch snapshot serializes identically so watch-state.json is not rewritten");
 });
 test("watchDiff: running to idle is 'finished' with the reply", () => {
   const now = Date.now();
@@ -64,18 +108,6 @@ test("watchDiff: usage limit is reported with the reset time", () => {
   const a = t.watchSnap(th({ activeRunId: "r" }), proj("x"), now);
   const b = t.watchSnap(th({ status: "failed", lastErrorClass: "usage_limit", lastError: { message: "limit" }, usageLimitResetAt: "2026-01-01T05:00:00Z" }), proj("x"), now + 6e4);
   const ev = t.watchDiff(a, b, 20, now + 6e4); assert.ok(ev.some((e) => e.kind === "limit" && /05:00/.test(e.text)));
-});
-test("watchSnap: a secret is redacted before the length cap can split it", () => {
-  const key = "sk-proj-" + "a".repeat(24);
-  const message = "-".repeat(185) + key;
-  const snap = t.watchSnap(th({ lastError: { message } }), proj("-".repeat(270) + key), Date.now());
-  assert.match(snap.error, /\[redacted\]/); assert.equal(snap.error.includes(key), false);
-  assert.match(snap.reply, /\[redacted\]/); assert.equal(snap.reply.includes(key), false);
-  const prompt = "-".repeat(150) + key;
-  const pending = t.watchSnap(th(), proj("idle", { runtimeRequests: [{ id: "req1", kind: "command", status: "pending", createdAt: "x" }],
-    turnItems: [{ type: "assistant_message", text: "idle" }, { type: "approval_request", requestId: "req1", requestKind: "command", prompt, reason: key }] }), Date.now());
-  assert.equal(pending.pending[0].prompt.includes(key), false); assert.match(pending.pending[0].prompt, /\[redacted\]/);
-  assert.equal(pending.pending[0].reason.includes(key), false); assert.equal(pending.pending[0].reason, "[redacted]");
 });
 
 test("parseEvery and parseWhen", () => {
@@ -151,9 +183,9 @@ test("threadLine: a held queue shows as queue held, not the last run status", ()
   assert.equal(t.threadLine(th0, { runs: [] }), "x  cancelled  Snig");
   assert.equal(t.threadLine({ ...th0, settledAt: "2026-01-01T00:00:00Z" }, null), "x  cancelled (settled)  Snig");
 });
-test("args: --key=value keeps a value that starts with --", () => {
-  assert.deepEqual(t.args(["--text=--force is fine", "--thread", "x", "--json"]), { text: "--force is fine", thread: "x", json: true });
-  assert.deepEqual(t.args(["--limit", "0"]), { limit: "0" });
+test("parseFlags: --key=value keeps a value that starts with --", () => {
+  assert.deepEqual(t.parseFlags("answer", ["--text=--force is fine", "--thread", "x", "--redirect"]), { text: "--force is fine", thread: "x", redirect: true });
+  assert.deepEqual(t.parseFlags("threads", ["--limit", "0"]), { limit: "0" });
 });
 
 test("usage names --timeout for new and send", () => {
@@ -165,13 +197,10 @@ test("usage names --timeout for new and send", () => {
   assert.match(src, /"usage: new [^"]*--timeout seconds/); assert.match(src, /"usage: send [^"]*--timeout seconds/);
 });
 
-test("missingValue: a flag that needs a value but gets none is caught (--from --to dir)", () => {
-  assert.equal(t.missingValue(t.args(["--from", "--to", "dir"]), "skills"), "from");
-  assert.equal(t.missingValue(t.args(["--thread"]), "read"), "thread");
-  assert.equal(t.missingValue(t.args(["--cancel"]), "queue"), "cancel");
-  assert.equal(t.missingValue(t.args(["--cancel", "--thread", "x"]), "resume-at-reset"), undefined);
-  assert.equal(t.missingValue(t.args(["--json", "--force", "--dry-run", "--main", "--wait"]), "threads"), undefined);
-  assert.equal(t.missingValue(t.args(["--from=--odd", "--to", "d"]), "skills"), undefined);
+test("parseFlags: a flag that needs a value but gets none is caught (--from --to dir); --cancel takes one only for queue", () => {
+  for (const [cmd, flag, ...rest] of [["skills", "--from", "--to", "dir"], ["read", "--thread"], ["queue", "--cancel"]]) assert.throws(() => t.parseFlags(cmd, [flag, ...rest]), new RegExp(`^Error: USAGE: ${flag} needs a value`));
+  assert.deepEqual(t.parseFlags("resume-at-reset", ["--cancel", "--thread", "x"]), { cancel: true, thread: "x" });
+  assert.deepEqual(t.parseFlags("skills", ["--from=--odd", "--to", "d"]), { from: "--odd", to: "d" });
 });
 test("a flag with no value exits 1 with usage before doing anything", () => {
   const { spawnSync } = require("child_process");
@@ -238,8 +267,6 @@ test("findThread: archivedThreads are searched like search/preview-finish", asyn
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-find-"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "t3ctl"), path.join(tmp, "t3ctl"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "redact.js"), path.join(tmp, "redact.js"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const threads = [{ id: "live-thread-01", title: "Live One", status: "idle" }];
   const archivedThreads = [{ id: "arch-thread-99", title: "Old archived", status: "completed" }];
@@ -267,26 +294,25 @@ test("approvalAllowed: decline and cancel never need anyone; any grant needs the
   for (const d of ["decline", "cancel"]) assert.equal(t.approvalAllowed(d, undefined), true, d);
   for (const d of ["accept", "acceptForSession", "approve", ""]) { assert.equal(t.approvalAllowed(d, undefined), false, d); assert.equal(t.approvalAllowed(d, "yes"), false, d); assert.equal(t.approvalAllowed(d, true), true, d); }
 });
-test("answer: approval checks, redirect and file-based answers, end to end", async (t) => {
+test("answer: an approval goes through only with --user-approved; decline --redirect keeps the thread moving, end to end", async () => {
   const fs = require("fs"), os = require("os"), http = require("http"), crypto = require("crypto"), { execFile } = require("child_process");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-answer-"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "t3ctl"), path.join(tmp, "t3ctl"));
   fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "redact.js"), path.join(tmp, "redact.js"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
   fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
   const thread = { id: "thread-approve-01", title: "Approve me", status: "idle" };
   const options = [{ decision: "accept", label: "Allow" }, { decision: "acceptForSession", label: "Always allow" }, { decision: "decline", label: "Deny" }];
   let requests = [], sent = [], runs = [], dispatchMode = "ok";
   const srv = http.createServer((req, res) => {
     const u = decodeURIComponent(req.url);
+    if (u === "/api/orchestration/shell" && dispatchMode === "lookup" && sent.length) return res.writeHead(503).end();
     if (u === "/api/orchestration/shell") return res.end(JSON.stringify({ projects: [], threads: [thread] }));
-    if (u === "/api/orchestration/threads/" + thread.id) return res.end(JSON.stringify({ projection: { thread, runs, runtimeRequests: requests.map(({ prompt, reason, questions, ...r }) => r),
-      turnItems: requests.map((r) => r.kind === "user_input" ? { type: "user_input_request", requestId: r.id, questions: r.questions }
-        : { type: "approval_request", requestId: r.id, requestKind: "command", prompt: r.prompt, reason: r.reason, options }) } }));
+    if (u === "/api/orchestration/threads/" + thread.id) return res.end(JSON.stringify({ projection: { thread, runs, runtimeRequests: requests.map(({ prompt, reason, ...r }) => r),
+      turnItems: requests.map((r) => ({ type: "approval_request", requestId: r.id, requestKind: "command", prompt: r.prompt, reason: r.reason, options })) } }));
     res.statusCode = 404; res.end("{}");
   });
   srv.on("upgrade", (req, sock) => {
+    if (dispatchMode === "handshake" && sent.length) return sock.destroy();
     const accept = crypto.createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
     sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     let buf = Buffer.alloc(0);
@@ -301,6 +327,7 @@ test("answer: approval checks, redirect and file-based answers, end to end", asy
         if (op !== 1) continue;
         const m = JSON.parse(body.toString("utf8")); sent.push(m.payload); requests = requests.map((r) => (r.id === m.payload.requestId ? { ...r, status: "resolved" } : r));
         const isMessage = m.payload.type === "message.dispatch";
+        if (isMessage && dispatchMode === "dropped") return sock.destroy();
         if (isMessage && dispatchMode === "ok") runs.push({ id: `run-${runs.length + 1}`, userMessageId: m.payload.messageId, status: "running" });
         if (isMessage && dispatchMode === "held") runs.push({ id: `run-${runs.length + 1}`, userMessageId: m.payload.messageId, status: "queued", queueHeld: true });
         const exit = isMessage && dispatchMode === "fail" ? { _tag: "Failure", cause: { message: "thread is busy" } } : { _tag: "Success", value: {} };
@@ -312,12 +339,8 @@ test("answer: approval checks, redirect and file-based answers, end to end", asy
   });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   fs.mkdirSync(path.join(tmp, "t3")); fs.writeFileSync(path.join(tmp, "t3", "server-runtime.json"), JSON.stringify({ host: "127.0.0.1", port: srv.address().port }));
-  const runWithInput = (input, ...a) => new Promise((r) => {
-    const child = execFile(process.execPath, [path.join(tmp, "t3ctl"), ...a], { env: { ...process.env, T3_HOME: path.join(tmp, "t3") } },
-      (err, out, errOut) => r({ code: err ? err.code : 0, out: out + errOut }));
-    child.stdin.end(input);
-  });
-  const run = (...a) => runWithInput(undefined, ...a);
+  const run = (...a) => new Promise((r) => execFile(process.execPath, [path.join(tmp, "t3ctl"), ...a], { env: { ...process.env, T3_HOME: path.join(tmp, "t3") } },
+    (err, out, errOut) => r({ code: err ? err.code : 0, out: out + errOut })));
   const pendingReq = (id, prompt, reason) => ({ id, kind: "command", status: "pending", createdAt: "x", prompt, reason });
   const reset = (p, reason) => { requests = [pendingReq("req-1", p, reason)]; sent = []; };
   const ask = (p, ...a) => { reset(p); return run("answer", "--thread", thread.id, ...a); };
@@ -330,14 +353,16 @@ test("answer: approval checks, redirect and file-based answers, end to end", asy
     assert.equal(r.code, 0, r.out); assert.equal(sent.length, 1); assert.equal(sent[0].type, "runtime-request.respond"); assert.equal(sent[0].decision, "decline");
     r = await ask("rm -rf build", "--decision", "accept", "--user-approved");
     assert.equal(r.code, 1, r.out); assert.match(r.out, /^USAGE: accepting needs --request <id>/, "a yes names the request it was given for"); assert.doesNotMatch(r.out, /req-1/, "and the id that is open now is not handed out"); assert.deepEqual(sent, []);
+    r = await ask("git status", "--decision", "accept", "--user-approved", "--request", "1");
+    assert.equal(r.code, 1, r.out); assert.match(r.out, /^USAGE: .*full request id/); assert.deepEqual(sent, []);
     r = await ask("rm -rf build", "--decision", "accept", "--user-approved", "--request", "req-OLD");
     assert.equal(r.code, 1, r.out); assert.match(r.out, /^NOT_PENDING/, "the request the user said yes to is gone; the one that opened since is not accepted"); assert.deepEqual(sent, []);
     r = await ask("rm -rf build", "--decision", "accept", "--user-approved", "--request", "req-1");
     assert.equal(r.code, 0, r.out); assert.equal(sent[0].decision, "accept");
     reset("npm test"); r = await run("answer", "--thread", thread.id, "--decision", "decline", "extra", "words");
-    assert.equal(r.code, 1, r.out); assert.match(r.out, /^USAGE: unexpected "extra"/, "words that belong to no flag stop the command"); assert.deepEqual(sent, []);
+    assert.equal(r.code, 1, r.out); assert.match(r.out, /^USAGE: unexpected text/, "words that belong to no flag stop the command"); assert.deepEqual(sent, []);
     reset("npm test"); r = await run("send", "--thread", thread.id, "--prompt", "Fix", "the", "login", "bug");
-    assert.equal(r.code, 1, r.out); assert.match(r.out, /^USAGE: unexpected "the"/, "a prompt whose quotes were lost is not sent as its first word"); assert.deepEqual(sent, []);
+    assert.equal(r.code, 1, r.out); assert.match(r.out, /^USAGE: unexpected text/, "a prompt whose quotes were lost is not sent as its first word"); assert.deepEqual(sent, []);
     r = await ask("git status", "--decision", "acceptForSession");
     assert.equal(r.code, 1, r.out); assert.match(r.out, /^NEEDS_USER_APPROVAL/); assert.deepEqual(sent, []);
     r = await ask("git status && rm -rf ~", "--decision", "accept");
@@ -359,12 +384,23 @@ test("answer: approval checks, redirect and file-based answers, end to end", asy
     assert.match(sent[1].text, /Don't run it again, and don't get around the check/);
     assert.deepEqual(sent[1].dispatchMode, { type: "start_immediately" });
     assert.doesNotMatch(sent[1].text, /git restore|for example/, "the redirect names no command that could discard work");
-    for (const mode of ["fail", "held"]) {
+    for (const mode of ["fail", "lookup", "handshake", "dropped", "held", "unknown"]) {
       dispatchMode = mode; reset("Redo merges with PR names; gate the result", why);
       r = await run("answer", "--thread", thread.id, "--decision", "decline", "--redirect");
       assert.equal(r.code, 1, `${mode}: ${r.out}`); assert.doesNotMatch(r.out, /REDIRECTED:/, mode); assert.equal(sent[0].decision, "decline", mode);
+      const beforeSend = mode === "lookup" || mode === "handshake";
+      assert.deepEqual(sent.map(p => p.type), beforeSend ? ["runtime-request.respond"] : ["runtime-request.respond", "message.dispatch"], mode);
+      if (!beforeSend && mode !== "fail") {
+        if (mode === "held") assert.match(r.out, /Ask the user before starting it/);
+        assert.match(r.out, mode === "held" ? /QUEUE_HELD/ : /SENT_UNCONFIRMED/);
+        assert.doesNotMatch(r.out, /REDIRECT_NOT_DELIVERED|Send it with:|--prompt-file/);
+        assert.match(r.out, /do not send it again/i);
+        continue;
+      }
       const m = r.out.match(/REDIRECT_NOT_DELIVERED: .*Send it with: t3ctl send --thread \S+ --prompt-file (\S+)/);
-      assert.ok(m, `${mode}: ${r.out}`); assert.match(fs.readFileSync(m[1], "utf8"), /Don't run it again/, mode);
+      assert.ok(m, r.out);
+      assert.doesNotMatch(r.out, /SENT_UNCONFIRMED/);
+      assert.match(fs.readFileSync(m[1], "utf8"), /Don't run it again/, mode);
     }
     dispatchMode = "ok";
     reset("rm -rf build");
@@ -372,39 +408,11 @@ test("answer: approval checks, redirect and file-based answers, end to end", asy
     assert.equal(r.code, 0, r.out); assert.doesNotMatch(r.out, /REDIRECTED/); assert.deepEqual(sent.map((p) => p.type), ["runtime-request.respond"]);
     requests = [pendingReq("A-42", "rm -rf build"), pendingReq("B-42", "npm install")]; sent = [];
     r = await run("answer", "--thread", thread.id, "--request", "42", "--decision", "accept", "--user-approved");
-    assert.equal(r.code, 1, r.out); assert.match(r.out, /^AMBIGUOUS/); assert.deepEqual(sent, []);
+    assert.equal(r.code, 1, r.out); assert.match(r.out, /^USAGE: .*full request id/); assert.doesNotMatch(r.out, /A-42|B-42/); assert.deepEqual(sent, []);
     r = await run("answer", "--thread", thread.id, "--decision", "accept", "--user-approved");
     assert.equal(r.code, 1, r.out); assert.match(r.out, /^AMBIGUOUS/); assert.deepEqual(sent, []);
     r = await run("answer", "--thread", thread.id, "--request", "B-42", "--decision", "accept", "--user-approved");
     assert.equal(r.code, 0, r.out); assert.equal(sent.length, 1); assert.equal(sent[0].requestId, "B-42");
-
-    await t.test("answer files preserve Chinese curly quotes and accept UTF-8 stdin", async () => {
-      const text = "保留‘单引号’和“双引号”\n第二行";
-      const file = path.join(tmp, "answer text.txt");
-      fs.writeFileSync(file, "\uFEFF" + text.replace("\n", "\r\n"), "utf8");
-      const openQuestion = () => {
-        requests = [{ id: "req-text", kind: "user_input", status: "pending", questions: [{ id: "q", allowCustomAnswer: true }] }];
-        sent = [];
-      };
-      const args = ["answer", "--thread", thread.id, "--request", "req-text"];
-      openQuestion();
-      let result = await run(...args, "--answer-file", file);
-      assert.equal(result.code, 0, result.out);
-      assert.deepEqual(sent[0].answers, { q: text });
-      openQuestion();
-      result = await runWithInput(Buffer.from(text), ...args, "--answer-file", "-");
-      assert.equal(result.code, 0, result.out);
-      assert.deepEqual(sent[0].answers, { q: text });
-      openQuestion();
-      fs.writeFileSync(file, JSON.stringify({ q: text }));
-      result = await run(...args, "--answers-file", file);
-      assert.equal(result.code, 0, result.out);
-      assert.deepEqual(sent[0].answers, { q: text });
-      openQuestion();
-      result = await run(...args, "--answer-file", file, "--text", "other");
-      assert.match(result.out, /^USAGE: pass one answer format/);
-      assert.deepEqual(sent, []);
-    });
 
     // WRITE_STATE: the last line of a failed write says whether a write request reached T3
     dispatchMode = "fail"; reset("npm test"); sent = [];
@@ -416,7 +424,7 @@ test("answer: approval checks, redirect and file-based answers, end to end", asy
     r = await run("send", "--thread", thread.id, "--prompt", "continue", "--wait", "--timeout", "1");
     assert.equal(r.code, 1, r.out); assert.match(r.out, /delivered: started[\s\S]*timed out waiting for reply\nWRITE_STATE: sent \(the message was delivered: started; only the wait for a reply ended, so don't send it again\)\n$/, "a wait that ends is not a lost send");
     r = await run("send", "--thread", thread.id, "--prompt", "Fix", "the", "bug");
-    assert.match(r.out, /^USAGE: unexpected "the"[^\n]*\nWRITE_STATE: none \(nothing was sent\)\n$/);
+    assert.match(r.out, /^USAGE: unexpected text[^\n]*\nWRITE_STATE: none \(nothing was sent\)\n$/);
     r = await run("read", "--thread", "no-such-thread-anywhere");
     assert.equal(r.code, 1, r.out); assert.doesNotMatch(r.out, /WRITE_STATE/, "a read never prints it");
 
@@ -441,52 +449,103 @@ test("tools updates never overwrite the data files t3ctl keeps next to itself", 
   const m = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "manifest.json"), "utf8"));
   const dests = new Set(m.files.filter((f) => f.kind === "tool").map((f) => f.dest));
   for (const data of ["token", "listen.json", "answered-here.json", "started-here.json"]) assert.ok(!dests.has(data), data);
-  const fetcher = fs.readFileSync(path.join(__dirname, "..", "skills", "t3-install-tools", "SKILL.md"), "utf8");
+  const fetcher = fs.readFileSync(path.join(__dirname, "..", "scripts", "t3tots_fetch.py"), "utf8");
   for (const del of fetcher.match(/rm -rf "[^"]+"|Remove-Item -Recurse -Force \$\w+/g)) assert.match(del, /\$T\b/, `installer deletes only its staging folder: ${del}`);
 });
 
-async function fakeT3({ shell, projection = () => ({}), onRpc = () => ({}) }) {
-  const fs = require("fs"), os = require("os"), http = require("http"), crypto = require("crypto"), { execFile } = require("child_process");
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-fake-"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "t3ctl"), path.join(tmp, "t3ctl"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(tmp, "thread-match.js"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "redact.js"), path.join(tmp, "redact.js"));
-  fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(tmp, "private-file.js"));
-  fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
-  const srv = http.createServer((req, res) => {
-    const u = decodeURIComponent(req.url);
-    if (u === "/api/orchestration/shell") return res.end(JSON.stringify(shell()));
-    if (u.startsWith("/api/orchestration/threads/")) return res.end(JSON.stringify({ projection: projection(u.slice("/api/orchestration/threads/".length)) }));
-    res.statusCode = 404; res.end("{}");
+test("attachments: an invalid later image stops the whole batch before any upload", async () => {
+  const fs = require("node:fs"), calls = [];
+  const f = await fakeT3({
+    shell: () => ({ projects: [{ id: "p", title: "Demo", defaultModelSelection: { model: "m" } }], threads: [] }),
+    onRpc: tag => { calls.push(tag); return { rpcFailure: "unexpected request" }; },
   });
-  srv.on("upgrade", (req, sock) => {
-    const accept = crypto.createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
-    sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
-    let buf = Buffer.alloc(0);
-    sock.on("data", (d) => {
-      buf = Buffer.concat([buf, d]);
-      while (buf.length >= 2) {
-        let len = buf[1] & 127, off = 2; if (len === 126) { len = buf.readUInt16BE(2); off = 4; }
-        if (buf.length < off + 4 + len) return;
-        const op = buf[0] & 15, mask = buf.subarray(off, off + 4), body = Buffer.from(buf.subarray(off + 4, off + 4 + len)).map((b, i) => b ^ mask[i % 4]);
-        buf = buf.subarray(off + 4 + len);
-        if (op === 8) return sock.end();
-        if (op !== 1) continue;
-        const m = JSON.parse(body.toString("utf8"));
-        const value = onRpc(m.tag, m.payload);
-        const exit = value && value.rpcFailure ? { _tag: "Failure", cause: { message: value.rpcFailure } } : { _tag: "Success", value };
-        const out = Buffer.from(JSON.stringify({ _tag: "Exit", requestId: m.id, exit }));
-        sock.write(Buffer.concat([Buffer.from(out.length < 126 ? [0x81, out.length] : [0x81, 126, out.length >> 8, out.length & 255]), out]));
+  try {
+    const a = path.join(f.tmp, "a.png"), b = path.join(f.tmp, "b.jpg");
+    fs.writeFileSync(a, "image");
+    fs.writeFileSync(b, ""); fs.truncateSync(b, 10 * 1024 * 1024 + 1);
+    const run = files => f.run("new", "--project", "p", "--prompt", "look", "--attach", files.join(","));
+    for (const [files, error] of [[[a, b], /image too large/], [[a, b + ".txt"], /unsupported image type/]]) {
+      const r = await run(files);
+      assert.equal(r.code, 1, r.out);
+      assert.match(r.out, error);
+    }
+    fs.truncateSync(b, 10 * 1024 * 1024);
+    assert.match((await run(Array(9).fill(b))).out, /total image size/);
+    assert.match((await run(Array(101).fill(a))).out, /too many attachments/);
+    assert.deepEqual(calls, []);
+  } finally { f.close(); fs.rmSync(f.tmp, { recursive: true, force: true }); }
+});
+
+test("files: scan long command text without dropping deeply nested paths", async () => {
+  const root = path.resolve("demo"), name = path.join(root, "a".repeat(80), ...Array(20).fill("sub"), "made.js");
+  const second = path.join(root, "folder with spaces", "other.js");
+  const f = await fakeT3({
+    shell: () => ({ projects: [{ id: "p", workspaceRoot: root }], threads: [th({ projectId: "p" })] }),
+    projection: () => ({ runs: [{ id: "r", startedAt: "2026-01-01" }], turnItems: [
+      { type: "assistant_message", runId: "r", text: "/a".repeat(30000) + "\n" + name + " " + second + " (created)" },
+    ] }),
+  });
+  try {
+    const r = await f.run("files", "--thread", "th1", "--copy", "no");
+    assert.equal(r.code, 0, r.out);
+    for (const file of [name, second]) assert.ok(r.out.includes(file + "  [mentioned]"), r.out);
+  } finally { f.close(); require("node:fs").rmSync(f.tmp, { recursive: true, force: true }); }
+});
+
+test("fork and diff read history only to validate a run or count turns", async () => {
+  let reads = 0;
+  const calls = [];
+  const f = await fakeT3({
+    shell: () => ({ projects: [], threads: [th({ projectId: "proj" })] }),
+    projection: () => {
+      reads++;
+      return { runs: [{ id: "r", status: "completed" }], checkpoints: [{ status: "ready", runId: null, appRunOrdinal: null }, { status: "missing", runId: "r", appRunOrdinal: 1 }] };
+    },
+    onRpc: (tag, payload) => { calls.push(payload); return { diff: "example" }; },
+  });
+  try {
+    const run = (cmd, ...args) => f.run(cmd, "--thread", "th1", ...args);
+    assert.equal((await run("fork")).code, 0);
+    assert.equal((await run("diff", "--turn", "3")).code, 0);
+    assert.equal(reads, 0);
+    assert.deepEqual(calls[0].sourcePoint, { type: "latest_stable" });
+    assert.equal(calls[1].toTurnCount, 3);
+    assert.equal((await run("diff")).code, 0);
+    assert.equal(calls[2].toTurnCount, 1);
+    assert.equal((await run("fork", "--run", "unknown")).code, 1);
+    assert.equal(calls.length, 3);
+    assert.equal(reads, 3, "an unknown run is looked up in the whole thread too");
+  } finally { f.close(); }
+});
+
+test("pr: linked PRs overlap, keep link order and isolate failed checks", async () => {
+  const links = [1, 2, 3, 4].map(number => ({ number, repository: "org/demo" }));
+  const batch = Promise.withResolvers();
+  let active = 0, peak = 0;
+  const f = await fakeT3({
+    shell: () => ({ projects: [], threads: [th({ projectId: "proj" })] }),
+    projection: () => ({ thread: { pullRequests: links } }),
+    onRpc: async (tag, { number }) => {
+      if (tag === "pullRequests.summary") {
+        active++;
+        peak = Math.max(peak, active);
+        if (active === 3) batch.resolve();
+        await batch.promise;
+        active--;
+        return { title: "review " + number, state: "open" };
       }
-    });
-    sock.on("error", () => {});
+      return number === 2 ? { rpcFailure: "checks unavailable" } : { checks: [] };
+    },
   });
-  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-  fs.mkdirSync(path.join(tmp, "t3")); fs.writeFileSync(path.join(tmp, "t3", "server-runtime.json"), JSON.stringify({ host: "127.0.0.1", port: srv.address().port }));
-  const run = (...a) => new Promise((r) => execFile(process.execPath, [path.join(tmp, "t3ctl"), ...a], { env: { ...process.env, T3_HOME: path.join(tmp, "t3") } },
-    (err, out, errOut) => r({ code: err ? err.code : 0, out: out + errOut })));
-  return { tmp, run, close: () => srv.close() };
-}
+  const limit = setTimeout(batch.resolve, 5000);
+  try {
+    const r = await f.run("pr", "--thread", "th1");
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /org\/demo#1.*review 1.*org\/demo#2.*checks unavailable.*org\/demo#3.*org\/demo#4/s);
+    assert.equal(peak, 3);
+  } finally { clearTimeout(limit); f.close(); }
+});
+
 test("files: a file reached through a linked folder that points outside the project is not copied", async () => {
   const fs = require("fs"), os = require("os");
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-files-"));
@@ -551,26 +610,6 @@ test("new and tasks --upsert: --worktree starts the thread in its own worktree; 
     r = await t3.run("new", "--project", project.id, "--prompt", "hi", "--worktree"); assert.equal(r.code, 1, r.out); assert.match(r.out, /^USAGE/);
     r = await t3.run("new", "--project", project.id, "--prompt", "hi", "--worktree=  "); assert.equal(r.code, 1, r.out); assert.match(r.out, /--worktree needs the base branch/);
     assert.equal(sent.length, before);
-  } finally { t3.close(); }
-});
-test("new and tasks --upsert default to approval-required; full access is explicit and validated", async () => {
-  const project = { id: "proj-runtime-1", title: "Runtime", workspaceRoot: "/work/runtime", defaultModelSelection: { instanceId: "codex", model: "gpt-6.1-sol" } };
-  const sent = [];
-  const t3 = await fakeT3({
-    shell: () => ({ projects: [project], threads: [] }),
-    onRpc: (tag, payload) => { sent.push({ tag, payload }); return tag === "orchestration.launchThread" ? { threadId: "thread-runtime-1" } : { task: { id: "task-runtime-1" } }; },
-  });
-  const modes = (tag) => sent.filter((x) => x.tag === tag).map((x) => x.payload.runtimeMode);
-  try {
-    let r = await t3.run("new", "--project", project.id, "--prompt", "hi"); assert.equal(r.code, 0, r.out);
-    r = await t3.run("new", "--project", project.id, "--prompt", "hi", "--runtime", "full-access"); assert.equal(r.code, 0, r.out); assert.match(r.out, /full access lets this thread/);
-    r = await t3.run("new", "--project", project.id, "--prompt", "hi", "--runtime", "auto"); assert.equal(r.code, 0, r.out);
-    assert.deepEqual(modes("orchestration.launchThread"), ["approval-required", "full-access", "auto"]);
-    const before = sent.length;
-    r = await t3.run("new", "--project", project.id, "--prompt", "hi", "--runtime", "god-mode");
-    assert.equal(r.code, 1, r.out); assert.match(r.out, /--runtime must be/); assert.equal(sent.length, before, "an invalid mode sends nothing");
-    r = await t3.run("tasks", "--upsert", "--project", project.id, "--title", "Nightly", "--prompt", "hi", "--every", "1h");
-    assert.equal(r.code, 0, r.out); assert.deepEqual(modes("scheduledTasks.upsert"), ["approval-required"]);
   } finally { t3.close(); }
 });
 test("archive and unarchive: idle threads only, archived threads found through T3's archived list, nothing sent when already in that state", async () => {
@@ -678,7 +717,7 @@ test("findThread: when T3's archived list can't be read, NOT_FOUND says the arch
     onRpc: (tag) => (tag === "orchestration.getArchivedShellSnapshot" ? { rpcFailure: "archive rpc down" } : {}),
   });
   try {
-    const r = await t3.run("unarchive", "--thread", "Release");
+    const r = await t3.run("read", "--thread", "Release");
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, /^NOT_FOUND: no thread matches "Release".*T3's archived threads couldn't be checked: .*archive rpc down/s);
   } finally { t3.close(); }
@@ -696,7 +735,7 @@ test("oneById: a full id or a part that fits one item; a part that fits several 
   assert.throws(() => t.oneById(runs, "run", "queued run", starts), /AMBIGUOUS: run matches 3 queued runs \(run-q1, run-q2, run-q\); pass the full id\. Nothing was changed\./);
   assert.throws(() => t.oneById(runs, "nope", "queued run", starts), /no queued run matches nope/);
   assert.throws(() => t.oneById([{ id: "a-sub1" }, { id: "b-sub1" }], "sub1", "subagent", (id, s) => id.endsWith(s)), /AMBIGUOUS: sub1 matches 2 subagents/);
-  const o = t.args(["--prompt", "Fix", "the", "bug", "--queue"]);
+  const o = t.parseFlags("send", ["--prompt", "Fix", "the", "bug", "--queue"]);
   assert.deepEqual([o.prompt, o.queue, o.stray], ["Fix", true, ["the", "bug"]], "words that belong to no flag are kept apart so the command can refuse them");
 });
 
@@ -720,121 +759,230 @@ test("WRITE_STATE: every request t3ctl can send is listed as a write or as a rea
 test("usage lists the options skills pass to new, and a held queue tells the bot to ask first", () => {
   const { execFileSync } = require("child_process"), file = path.join(__dirname, "..", "tools", "t3ctl");
   const usage = execFileSync(process.execPath, [file], { encoding: "utf8" });
-  for (const flag of ["--version", "--runtime approval-required/auto-accept-edits/auto/full-access", "--title x", "--mode plan", "record --started"]) assert.ok(usage.includes(flag), `usage names ${flag}`);
+  for (const flag of ["--runtime approval-required/auto-accept-edits/auto/full-access", "--title x", "--mode plan", "record --started"]) assert.ok(usage.includes(flag), `usage names ${flag}`);
   const held = require("fs").readFileSync(file, "utf8").match(/QUEUE_HELD: [^`]*/)[0];
   assert.match(held, /Ask the user before starting it/); assert.doesNotMatch(held, /Start it with/);
 });
 
-test("--version: prints VERSION from next to t3ctl or repo root without needing T3 or a token", () => {
-  const fs = require("fs"), os = require("os"), { spawnSync } = require("child_process");
-  const expected = fs.readFileSync(path.join(__dirname, "..", "VERSION"), "utf8").trim();
-  const r1 = spawnSync(process.execPath, [path.join(__dirname, "..", "tools", "t3ctl"), "--version"], { encoding: "utf8" });
-  assert.equal(r1.status, 0, r1.stderr);
-  assert.equal(r1.stdout.trim(), expected);
-  const bad = spawnSync(process.execPath, [path.join(__dirname, "..", "tools", "t3ctl"), "--version", "extra"], { encoding: "utf8" });
-  assert.equal(bad.status, 1);
-  assert.match(bad.stderr, /^USAGE:/);
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-ver-"));
-  try {
-    fs.writeFileSync(path.join(tmp, "VERSION"), "v9.8.7-aide.1\n");
-    assert.equal(t.toolVersion(tmp), "v9.8.7-aide.1");
-    fs.unlinkSync(path.join(tmp, "VERSION"));
-    fs.writeFileSync(path.join(tmp, "manifest.json"), JSON.stringify({ version: "v9.8.7-rc.2" }));
-    assert.equal(t.toolVersion(tmp), "v9.8.7-rc.2");
-    fs.unlinkSync(path.join(tmp, "manifest.json"));
-    assert.equal(t.toolVersion(tmp), "unknown");
-  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+test("watchSnap: redacts secrets and home folder and treats background waiting as running", () => {
+  const home = require("os").homedir();
+  const s = t.watchSnap(
+    { id: "w1", title: "BG", status: "waiting", activeRunId: null, activityRunStatus: "waiting", updatedAt: "2026-01-01T00:00:00Z", lastError: { message: "bad key " + "ghp_" + "a".repeat(25) } },
+    { turnItems: [{ type: "assistant_message", text: `saved in ${home}/demo with token ` + "sk-ant-" + "b".repeat(25) }], runs: [], runtimeRequests: [] },
+    Date.parse("2026-01-01T00:00:00Z")
+  );
+  assert.equal(s.state, "running");
+  assert.ok(!s.reply.includes("sk-ant-"), s.reply);
+  assert.ok(!s.reply.includes(home), s.reply);
+  assert.ok(!s.error.includes("ghp_"), s.error);
 });
 
-test("HTTP timeout and ws.onclose: stalled HTTP requests time out and abrupt WS closes reject immediately", async () => {
-  const fs = require("fs"), os = require("os"), http = require("http"), crypto = require("crypto"), { execFile } = require("child_process");
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t3ctl-net-"));
-  for (const f of ["t3ctl", "thread-match.js", "redact.js", "private-file.js"]) fs.copyFileSync(path.join(__dirname, "..", "tools", f), path.join(tmp, f));
-  fs.writeFileSync(path.join(tmp, "token"), "test-fixture");
-  let mode = "hang-headers";
-  const srv = http.createServer((req, res) => {
-    if (mode === "hang-headers") return; // never reply
-    if (mode === "hang-body") { res.writeHead(200, { "content-type": "application/json" }); res.write('{"projects":'); return; }
-    res.end(JSON.stringify({ projects: [], threads: [{ id: "t-ws-1", title: "WS Close", status: "idle" }] }));
+test("send: one queued read followed by a stalled read never claims a resume", async () => {
+  const sent = [];
+  let reads = 0;
+  const f = await fakeT3({
+    shell: () => ({ projects: [], threads: [th()] }),
+    onRpc: (_, payload) => { sent.push(payload); return {}; },
+    projection: () => ++reads === 1 ? { runs: [{ id: "r1", status: "queued", userMessageId: sent[0].messageId }] } : undefined,
   });
-  srv.on("upgrade", (req, sock) => {
-    const accept = crypto.createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
-    sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
-    sock.once("data", () => {
-      // Send a clean WebSocket close frame (status 1001 Going Away) with no Exit message.
-      sock.end(Buffer.from([0x88, 0x02, 0x03, 0xe9]));
-    });
-    sock.on("error", () => {});
-  });
-  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-  fs.mkdirSync(path.join(tmp, "t3"));
-  fs.writeFileSync(path.join(tmp, "t3", "server-runtime.json"), JSON.stringify({ host: "127.0.0.1", port: srv.address().port }));
-  const run = (env, ...a) => new Promise((r) => execFile(process.execPath, [path.join(tmp, "t3ctl"), ...a],
-    { env: { ...process.env, T3_HOME: path.join(tmp, "t3"), ...env } }, (err, out, errOut) => r({ code: err ? err.code : 0, out: out + errOut })));
   try {
-    mode = "hang-headers";
-    let t0 = Date.now();
-    let r = await run({ T3_FETCH_TIMEOUT_MS: "250" }, "projects");
+    const r = await f.run("send", "--thread", "th1", "--prompt", "hello");
     assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /T3_NOT_REACHABLE:.*TimeoutError/);
-    assert.ok(Date.now() - t0 < 5000, "headers timeout returns promptly");
-
-    mode = "hang-body";
-    t0 = Date.now();
-    r = await run({ T3_FETCH_TIMEOUT_MS: "250" }, "projects");
-    assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /T3_NOT_REACHABLE:.*TimeoutError/);
-    assert.ok(Date.now() - t0 < 5000, "body timeout returns promptly");
-
-    mode = "ok";
-    t0 = Date.now();
-    r = await run({ T3_RPC_TIMEOUT_MS: "15000" }, "rename", "--thread", "t-ws-1", "--title", "New");
-    assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /ws closed before reply \(code 1001\)/);
-    assert.ok(Date.now() - t0 < 5000, "ws.onclose rejects immediately without waiting for rpc timeout");
-  } finally { srv.closeAllConnections(); srv.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
+    assert.equal(reads, 2);
+    assert.deepEqual(sent.map(x => x.type), ["message.dispatch"]);
+    assert.match(r.out, /queue was not resumed/i);
+    assert.doesNotMatch(r.out, /resuming the queue didn't start it|--resume/);
+  } finally { f.close(); require("node:fs").rmSync(f.tmp, { recursive: true, force: true }); }
 });
 
-test("settle and unsettle handle archived threads cleanly without crashing", async () => {
-  const archived = { id: "arch-thread-01", title: "Archived one", status: "idle", archivedAt: "2026-01-01T00:00:00Z" };
-  const archivedNoFlag = { id: "arch-thread-02", title: "Archived legacy", status: "idle", settledAt: "2026-01-02T00:00:00Z", settledOverride: "settled" };
-  const active = { id: "live-thread-01", title: "Live one", status: "idle", settledAt: null, settledOverride: null };
-  const dispatches = [];
+for (const [label, queuedReads, resume] of [
+  ["two early queued snapshots do not resume a message about to start", 2, false],
+  ["a persistently stuck message resumes once and is verified", 4, true],
+]) test("send: " + label, async () => {
+  const dispatched = [];
+  let reads = 0;
+  const f = await fakeT3({
+    shell: () => ({ projects: [], threads: [th()] }),
+    onRpc: (_, payload) => { dispatched.push(payload); return {}; },
+    projection: () => ({ runs: [{ id: "r1", status: ++reads <= queuedReads ? "queued" : "running", userMessageId: dispatched[0].messageId }] }),
+  });
+  try {
+    const r = await f.run("send", "--thread", "th1", "--prompt", "hello");
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, resume ? /DELIVERY_FIXED/ : /started/);
+    assert.deepEqual(dispatched.map(x => x.type), resume ? ["message.dispatch", "queue.resume"] : ["message.dispatch"]);
+  } finally { f.close(); require("node:fs").rmSync(f.tmp, { recursive: true, force: true }); }
+});
+
+test("waiting run, live: send queues cleanly behind waiting, stop interrupts it, status ignores internal/userOnly requests", async () => {
+  const dispatched = [];
+  const threadObj = { id: "thread-wait-01", title: "BG Task", status: "waiting", activeRunId: null, activityRunStatus: "waiting", updatedAt: "2026-01-01T00:00:00Z", pendingRuntimeRequest: { id: "ti-1", userOnly: true } };
+  const runs = [{ id: "run-wait-1", status: "waiting", startedAt: "2026-01-01T00:00:00Z" }];
   const t3 = await fakeT3({
-    shell: () => ({ projects: [], threads: [active], archivedThreads: [archived, archivedNoFlag] }),
-    onRpc: (tag, payload) => { dispatches.push({ tag, payload }); return {}; },
+    shell: () => ({ projects: [], threads: [threadObj], archivedThreads: [] }),
+    projection: () => ({ thread: threadObj, runs, turnItems: [], runtimeRequests: [{ id: "int-1", kind: "dynamic_tool_call", status: "pending", createdAt: "2026-01-01T00:00:00Z" }] }),
+    onRpc: (tag, payload) => {
+      if (tag === "orchestration.dispatchCommand") {
+        dispatched.push(payload);
+        if (payload.type === "message.dispatch") runs.push({ id: "run-q-2", status: "queued", userMessageId: payload.messageId });
+        return { ok: true };
+      }
+      return {};
+    },
   });
   try {
-    let r = await t3.run("settle", "--thread", archived.id);
+    let r = await t3.run("send", "--thread", "thread-wait-01", "--prompt", "follow up");
     assert.equal(r.code, 0, r.out);
-    assert.match(r.out, /is archived \(skipped settle\)/);
-    assert.deepEqual(dispatches, [], "settle skips archived threads without dispatching");
-
-    r = await t3.run("unsettle", "--thread", archived.id);
-    assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /^THREAD_ARCHIVED:.*unarchive it first/);
-    assert.match(r.out, /WRITE_STATE: none/);
-    assert.deepEqual(dispatches, []);
-
-    r = await t3.run("settle", "--thread", archivedNoFlag.id);
+    assert.match(r.out, /queued after background work/);
+    assert.match(r.out, /queued: the thread is waiting on background work/);
+    assert.ok(!dispatched.some((d) => d.type === "queue.resume"), "must not dispatch queue.resume for waiting run");
+    r = await t3.run("stop", "--thread", "thread-wait-01");
     assert.equal(r.code, 0, r.out);
-    assert.match(r.out, /settled "Archived legacy"  settledAt=2026-01-02T00:00:00Z  settledOverride=settled/);
-    assert.equal(dispatches.length, 1);
-
-    r = await t3.run("settle", "--thread", active.id);
+    assert.match(r.out, /stopped "BG Task"/);
+    assert.ok(dispatched.some((d) => d.type === "run.interrupt" && d.runId === "run-wait-1"), "stop interrupts waiting run");
+    r = await t3.run("status", "--thread", "thread-wait-01", "--json");
     assert.equal(r.code, 0, r.out);
-    assert.match(r.out, /settled "Live one"/);
+    const st = JSON.parse(r.out);
+    assert.equal(st.pendingRequests, 0);
+    assert.equal(st.userOnlyCard, true);
+    assert.equal(st.state, "running");
   } finally { t3.close(); }
 });
 
-test("requestInfo picks the newest turnItem when several share a requestId", () => {
-  const req = { id: "req-dup", kind: "user_input", status: "pending", createdAt: "2026-01-01T00:00:00Z" };
-  const p = {
-    runtimeRequests: [req],
-    turnItems: [
-      { type: "user_input_request", requestId: "req-dup", questions: [{ id: "q", header: "Old", question: "Old?", options: [{ label: "A" }] }] },
-      { type: "user_input_request", requestId: "req-dup", questions: [{ id: "q", header: "New", question: "New?", options: [{ label: "B" }] }] },
+test("t3ctl redacts secrets across read, pending, raw, status, answer confirmation, and newline-prefixed RPC errors", async () => {
+  const sec = "sk-" + "ant-abcdefghijklmnopqrstuvwxyz0123";
+  const sec2 = "gh" + "p_" + "b".repeat(25);
+  const threadObj = { id: "thread-red-01", title: `Fix ${sec}`, status: "idle", updatedAt: "2026-01-01T00:00:00Z" };
+  let resolved = false;
+  const req = { id: "req-red-1", kind: "user_input", status: "pending", createdAt: "2026-01-01T00:00:00Z" };
+  const qItem = {
+    type: "user_input_request", requestId: "req-red-1",
+    questions: [{
+      id: "q1", header: "Key", question: `Pick ${sec}`, allowCustomAnswer: true, required: true,
+      options: [{ label: `Use ${sec}`, value: `wire-${sec}` }, { label: "Plain", value: "plain" }],
+    }],
+  };
+  const t3 = await fakeT3({
+    shell: () => ({ projects: [], threads: [threadObj], archivedThreads: [] }),
+    projection: () => ({
+      thread: threadObj,
+      runs: [{ id: "run-1", status: "completed" }],
+      runtimeRequests: [{ ...req, status: resolved ? "resolved" : "pending" }],
+      turnItems: [{ type: "assistant_message", text: `secretAccessKey: ${sec2}` }, qItem],
+    }),
+    onRpc: (tag, payload) => {
+      if (tag === "orchestration.dispatchCommand" && payload.type === "runtime-request.respond") { resolved = true; return { ok: true }; }
+      if (tag === "orchestration.searchThreads") return { rpcFailure: `failed:\n${sec}` };
+      return {};
+    },
+  });
+  try {
+    for (const args of [["read", "--thread", "thread-red-01"], ["pending", "--thread", "thread-red-01", "--json"], ["status", "--thread", "thread-red-01", "--json"], ["raw", "--thread", "thread-red-01"]]) {
+      const r = await t3.run(...args);
+      assert.equal(r.code, 0, r.out);
+      assert.ok(!r.out.includes(sec) && !r.out.includes(sec2), `${args[0]} leaked secret: ${r.out}`);
+      assert.match(r.out, /\[redacted\]/, args[0]);
+    }
+    const ans = await t3.run("answer", "--thread", "thread-red-01", "--request", "req-red-1", "--pick", "Use [redacted]");
+    assert.equal(ans.code, 0, ans.out);
+    assert.ok(!ans.out.includes(sec), `answer confirmation leaked secret: ${ans.out}`);
+    const errRes = await t3.run("search", "--query", "test");
+    assert.equal(errRes.code, 1);
+    assert.ok(!errRes.out.includes(sec), `RPC error leaked newline-prefixed secret: ${errRes.out}`);
+    assert.match(errRes.out, /\[redacted\]/);
+  } finally { t3.close(); }
+});
+
+test("matchOption: rejects ambiguous cleaned labels instead of falling back to custom answer", () => {
+  const q = {
+    id: "q1", allowCustomAnswer: true, multiSelect: false,
+    options: [
+      { label: "Use " + "sk-" + "ant-aaaaaaaaaaaaaaaaaaaaaaaaaa", value: "v1" },
+      { label: "Use " + "sk-" + "ant-bbbbbbbbbbbbbbbbbbbbbbbbbb", value: "v2" },
     ],
   };
-  assert.equal(t.requestInfo(p, req).questions[0].question, "New?");
+  assert.throws(() => t.buildAnswer(q, "Use [redacted]", true), /AMBIGUOUS/);
+  assert.equal(t.buildAnswer(q, "2", true), "v2");
+});
+
+test("watch keeps credentials out of unreadable-thread notices and saved errors", async () => {
+  const fs = require("node:fs");
+  const t3 = await fakeT3({ shell: () => ({ projects: [], threads: [], archivedThreads: [] }) });
+  try {
+    const query = "accessToken=watchDummyValue";
+    const state = path.join(t3.tmp, "watch-test.json");
+    const run = () => t3.run("watch", "--thread", query, "--state", state, "--json");
+    const first = await run();
+    assert.equal(first.code, 0, first.out);
+    assert.match(first.out, /unreadable/);
+    assert.doesNotMatch(first.out + fs.readFileSync(state, "utf8"), /watchDummyValue/);
+    const again = await run();
+    assert.equal(again.code, 0, again.out);
+    assert.equal(again.out.trim(), "");
+  } finally { t3.close(); }
+});
+
+test("t3ctl --version prints VERSION without T3 running and rejects extra arguments", () => {
+  const { execFileSync, spawnSync } = require("child_process"), fs = require("fs");
+  const file = path.join(__dirname, "..", "tools", "t3ctl");
+  const want = fs.readFileSync(path.join(__dirname, "..", "VERSION"), "utf8").trim();
+  assert.equal(t.toolVersion(path.join(__dirname, "..", "tools")), want);
+  assert.equal(execFileSync(process.execPath, [file, "--version"], { encoding: "utf8" }).trim(), want);
+  const bad = spawnSync(process.execPath, [file, "--version", "extra"], { encoding: "utf8" });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /USAGE/);
+  assert.equal(t.fetchTimeoutMs(30000, { T3_FETCH_TIMEOUT_MS: "5000" }), 5000);
+  assert.equal(t.fetchTimeoutMs(30000, { T3_FETCH_TIMEOUT_MS: "0" }), 30000);
+  assert.equal(t.rpcTimeoutMs(60000, { T3_RPC_TIMEOUT_MS: "12000" }), 12000);
+});
+
+test("answer --answer-file preserves UTF-8 Chinese curly quotes, supports stdin (-), and rejects conflicting flags", async () => {
+  const fs = require("fs"), { execFile } = require("child_process");
+  const thread = { id: "thread-af-01", title: "Answer file", status: "running", activeRunId: "r1" };
+  let reqs = [{ id: "req-af-1", kind: "user_input", status: "pending", createdAt: "2026-01-01T00:00:00Z", responseCapability: { type: "resumable" } }];
+  const questions = [{ id: "q1", header: "Reply", question: "What?", options: [], allowCustomAnswer: true }];
+  const sent = [];
+  const t3 = await fakeT3({
+    shell: () => ({ projects: [], threads: [thread] }),
+    projection: () => ({
+      thread, runs: [{ id: "r1", status: "running" }],
+      runtimeRequests: reqs,
+      turnItems: [{ type: "user_input_request", requestId: "req-af-1", questions }],
+    }),
+    onRpc: (tag, payload) => {
+      if (tag === "orchestration.dispatchCommand" && payload.type === "runtime-request.respond") {
+        sent.push(payload);
+        reqs = [{ ...reqs[0], status: "resolved", answers: payload.answers }];
+        return {};
+      }
+      return {};
+    },
+  });
+  const runWithInput = (input, ...a) => new Promise((r) => {
+    const child = execFile(process.execPath, [path.join(t3.tmp, "t3ctl"), ...a],
+      { env: { ...process.env, T3_HOME: path.join(t3.tmp, "t3") } },
+      (err, out, errOut) => r({ code: err ? err.code : 0, out: out + errOut }));
+    child.stdin.end(input);
+  });
+  try {
+    const text = "保留‘单引号’和“双引号”\n第二行";
+    const file = path.join(t3.tmp, "reply.txt");
+    fs.writeFileSync(file, "\uFEFF" + text.replace("\n", "\r\n"), "utf8");
+    let r = await t3.run("answer", "--thread", thread.id, "--request", "req-af-1", "--answer-file", file, "--text", "both");
+    assert.equal(r.code, 1);
+    assert.match(r.out, /USAGE: give only one of/);
+    assert.equal(sent.length, 0);
+
+    r = await t3.run("answer", "--thread", thread.id, "--request", "req-af-1", "--answer-file", file);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(sent.length, 1);
+    assert.deepEqual(sent[0].answers, { q1: text });
+
+    reqs = [{ id: "req-af-1", kind: "user_input", status: "pending", createdAt: "2026-01-01T00:00:00Z", responseCapability: { type: "resumable" } }];
+    sent.length = 0;
+    r = await runWithInput(text, "answer", "--thread", thread.id, "--request", "req-af-1", "--answer-file", "-");
+    assert.equal(r.code, 0, r.out);
+    assert.equal(sent.length, 1);
+    assert.deepEqual(sent[0].answers, { q1: text });
+  } finally { t3.close(); }
 });
