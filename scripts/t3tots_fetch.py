@@ -29,7 +29,7 @@ Installs tools only. Live Grok Bot skills are applied by the main agent with Upd
 other agents install skills with `t3ctl skills install`. The tools folder stays flat: each file
 goes to its manifest `dest` (tools/windows/t3ctl.cmd becomes t3ctl.cmd)."""
 import concurrent.futures, difflib, hashlib, json, os, pathlib, re, shutil, subprocess, sys, time, unicodedata, urllib.error, urllib.request
-REPO = "zijun1992/t3-Aide"; PIN = "v1.5.2-aide.3"
+REPO = "zijun1992/t3-Aide"; PIN = "v1.6.1-aide.1"
 PINNED = {
  "tools/t3q.py": ["t3q.py", "7b139a42674d806ffde9e449aabac091a48dd26964f6b9799b9076d804f53877"],
  "tools/t3node.py": ["t3node.py", "8207b414f1a59b16339521d5b803f7878b5555c1593750b1703e18e5f6893589"],

@@ -1,6 +1,6 @@
 # T3 Tots
 
-t3-Aide, based on Deepusleepy/t3-tots (MIT).
+t3-Aide, based on Deepusleepy/t3-tots (MIT). Current release: `v1.6.1-aide.1`.
 
 A chat companion for [T3 Code](https://github.com/pingdotgg/t3code) that pairs T3 Code's official MCP server with local helper tools and 25 skills. Works with Grok Bot, Claude Code, Codex, Cursor, and Hermes.
 

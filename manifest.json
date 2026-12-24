@@ -1,8 +1,8 @@
 {
  "name": "t3-tots",
- "version": "v1.5.2-aide.3",
+ "version": "v1.6.1-aide.1",
  "repo": "https://github.com/zijun1992/t3-Aide",
- "raw_base": "https://raw.githubusercontent.com/zijun1992/t3-Aide/v1.5.2-aide.3/",
+ "raw_base": "https://raw.githubusercontent.com/zijun1992/t3-Aide/v1.6.1-aide.1/",
  "requires": {
   "python": ">=3.8",
   "node": ">=22 (t3ctl, t3listen), >=18 (export.js, survey.js)"
@@ -249,7 +249,7 @@
    "dest": "t3tots_fetch.py",
    "kind": "fetcher",
    "bytes": 46497,
-   "sha256": "dc94e3d8c5d30c23b51cdf3c7d85c7771248fc7da0921bd4489106add56d90fd"
+   "sha256": "17080b927bfaf61ce05447aba5ce94d62cc99747eeaf6064db6d98e0274094b1"
   },
   {
    "path": "skills/t3-checkup/SKILL.md",
@@ -291,7 +291,7 @@
    "dest": "t3-getting-started/SKILL.md",
    "kind": "skill",
    "bytes": 16203,
-   "sha256": "267925f79a030e54771b625010f022cf785ccc034e2aa1e6785b479c3b752350"
+   "sha256": "7ea9392795ae8c643dd40cb4f1f9527a2ec34b11b943ff77ddeb9a0c00675310"
   },
   {
    "path": "skills/t3-handoff/SKILL.md",
@@ -305,7 +305,7 @@
    "dest": "t3-install-tools/SKILL.md",
    "kind": "skill",
    "bytes": 26805,
-   "sha256": "1807cfd4fd35858447829c20734afeba3afba57b7e9dcd6b35e017ebc5fd5884"
+   "sha256": "4d71f613e135d696a46d5da2c54bf8633f8c2d6c5af54c80b31443c1c05830b4"
   },
   {
    "path": "skills/t3-new-thread/SKILL.md",
