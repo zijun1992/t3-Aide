@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Find private details in files before they reach the repo.
 
-Usage: python3 scripts/scan-private.py [--require-words] FILE_OR_FOLDER...   (exit 1 and print each hit if anything is found)
+Usage: python3 scripts/scan-private.py [--require-words] [--redact-hits] FILE_OR_FOLDER...   (exit 1 and print each hit if anything is found; --redact-hits prints file:line and kind only, for CI logs)
   --require-words  also exit 1 (NO_PRIVATE_WORDS) when no private words are set, unless T3TOTS_NO_PRIVATE_WORDS=1 says you chose to skip them
 Blocks: email addresses, home folders (/Users/<name>, /home/<name>, C:\\Users\\<name>, with or without a trailing slash),
 personal folders under the home folder (~ or $HOME then Developer, Projects, Documents, ...), machine ids (UUIDs),
@@ -20,8 +20,8 @@ PATTERNS = [
      re.compile(r"[A-Za-z0-9._%+-]+@(?:example\.(?:com|org)|users\.noreply\.github\.com)|git@github\.com", re.I)),
     # Home folders with or without a trailing separator. Placeholder names (you, me, name, user), Shared and the Linuxbrew
     # service account are allowed.
-    ("home folder", re.compile(r"/(?:Users|home)/[A-Za-z][A-Za-z0-9._-]*|[A-Za-z]:\\{1,2}Users\\{1,2}[A-Za-z][A-Za-z0-9._-]*", re.I),
-     re.compile(r"/(?:Users|home)/(?:you|me|name|user|Shared|linuxbrew)|[A-Za-z]:\\{1,2}Users\\{1,2}(?:you|me|name|user|Public)", re.I)),
+    ("home folder", re.compile(r"/(?:Users|home)/[A-Za-z][A-Za-z0-9._-]*|[A-Za-z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)[A-Za-z][A-Za-z0-9._-]*", re.I),
+     re.compile(r"/(?:Users|home)/(?:you|me|name|user|Shared|linuxbrew)|[A-Za-z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)(?:you|me|name|user|Public)", re.I)),
     # A personal folder under the home folder. Dot folders, Library and t3-tots are generic, so they pass.
     ("personal path", re.compile(HOME_VAR + r"[/\\](?:Developer|Projects|Documents|Desktop|Code|src|dev|work|repos|git|GitHub|Sites)\b", re.I), None),
     ("machine id", re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"),
@@ -85,12 +85,18 @@ def files(args):
     for a in args:
         p = pathlib.Path(a)
         if p.is_dir():
-            yield from sorted(x for x in p.rglob("*") if x.is_file() and ".git" not in x.parts and "__pycache__" not in x.parts)
+            if ".git" in p.parts or "__pycache__" in p.parts: continue
+            for root, dirs, names in os.walk(p):
+                dirs[:] = sorted(d for d in dirs if d not in (".git", "__pycache__"))
+                for name in sorted(names):
+                    if name in (".git", "__pycache__"): continue
+                    entry = pathlib.Path(root) / name
+                    if entry.is_file(): yield entry
         elif p.is_file():
             yield p
 
 
-def scan(paths, words, skipped=None):
+def scan(paths, words, skipped=None, redact=False):
     word_res = [(w, re.compile(r"(?<!\w)" + re.escape(w) + r"(?!\w)", re.I)) for w in words]
     hits = []
     skipped = [] if skipped is None else skipped
@@ -104,25 +110,26 @@ def scan(paths, words, skipped=None):
                 for m in rx.finditer(line):
                     if allow and allow.fullmatch(m.group(0)):
                         continue
-                    if hashlib.sha256(m.group(0).encode("utf-8")).hexdigest() in fixtures:
+                    if fixtures and hashlib.sha256(m.group(0).encode("utf-8")).hexdigest() in fixtures:
                         skipped.append(f"{f}:{n}: {kind}")
                         continue
-                    hits.append(f"{f}:{n}: {kind}: {m.group(0)}")
+                    hits.append(f"{f}:{n}: {kind}: {'[redacted]' if redact else m.group(0)}")
             for w, rx in word_res:
                 if rx.search(line):
-                    hits.append(f"{f}:{n}: private word '{w}'")
+                    hits.append(f"{f}:{n}: private word {'[redacted]' if redact else repr(w)}")
     return hits
 
 
 def main():
     require = "--require-words" in sys.argv[1:]
-    paths = [a for a in sys.argv[1:] if a != "--require-words"]
+    redact = "--redact-hits" in sys.argv[1:]
+    paths = [a for a in sys.argv[1:] if a not in ("--require-words", "--redact-hits")]
     if not paths:
         print(__doc__.strip())
         return 2
     words = private_words()
     skipped = []
-    hits = scan(list(files(paths)), words, skipped)
+    hits = scan(list(files(paths)), words, skipped, redact)
     for h in hits:
         print(h)
     opted_out = os.environ.get("T3TOTS_NO_PRIVATE_WORDS") == "1"

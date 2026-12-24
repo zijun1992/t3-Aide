@@ -6,7 +6,7 @@ description: >-
   Use on the first chat, when no T3 Tots setup is saved in memory, or when the
   user says "set up T3 Tots" / "getting started".
 ---
-If you are not Grok Bot, stop here. Install and verify the tools by following AGENTS.md in this release, and skip every step below (box, ListMachines, routines, cards, memory, phone setup; t3-tots-rules "Grok Bot only" lists what to do instead).
+If you are not Grok Bot, stop here. Install and verify the tools by following https://raw.githubusercontent.com/zijun1992/t3-Aide/v1.5.2-aide.3/AGENTS.md, and skip every step below (box, ListMachines, routines, cards, memory, phone setup; t3-tots-rules "Grok Bot only" lists what to do instead).
 
 Follow the t3-tots-rules skill (skills/t3-tots-rules/SKILL.md). Detection is read-only. Nothing is written to the user's computers until they say yes, and the token needs its own yes.
 
@@ -24,7 +24,7 @@ curl -fsSL -o "$f" https://raw.githubusercontent.com/zijun1992/t3-Aide/v1.5.2-ai
 The file must be a PNG under 5 MB whose sha256 is `ae44bdac0842f21d74b7cc93975af0a3abc29e7c7b306e87f737d5f07c950f2e` (`sha256sum /workspace/t3-tots-avatar.png`). Then call UpdateAvatar with action `set` and path `/workspace/t3-tots-avatar.png`. Never open T3's `secrets/`, the tools folder `token` or `listen.json`, or any auth file. If both downloads fail, the hash does not match, or UpdateAvatar fails or is missing, say one line that they can set a picture later, and continue. Do not retry. Remember the result for this run.
 
 ## 1. Detect (no questions yet)
-1. **Box tools and full skills** (box and the user's own skill library only, no yes needed, nothing touches the user's computers): save the fetcher from t3-install-tools "Box copy" to `/workspace/t3tots_fetch.py` whenever that file is missing or differs from it, also when the box tools are already there. An older fetcher can't see template placeholders. If `/workspace/t3-tots-tools/manifest.json` is missing, run "Box copy" now. Then do the checks under t3-install-tools "After an update" right away, before any question: on a bot made from the template this saves the full copy of every t3-* skill, with no computer connected and no setup yes. If it fails (no network, `HASH_MISMATCH`, or `REPO_PRIVATE_OR_MISSING`), say so in the report and use t3-install-tools "Private repo" later. The read-only probe still runs.
+1. **Box tools and full skills** (box and the user's own skill library only, no yes needed, nothing touches the user's computers): get the fetcher with the command in t3-install-tools "Box copy", also when the box tools are already there. An older fetcher can't see template placeholders. If `/workspace/t3-tots-tools/manifest.json` is missing, run "Box copy" now. Then do the checks under t3-install-tools "After an update" right away, before any question: on a bot made from the template this saves the full copy of every t3-* skill, with no computer connected and no setup yes. If it fails (no network, `HASH_MISMATCH`, or `REPO_PRIVATE_OR_MISSING`), say so in the report and use t3-install-tools "Private repo" later. The read-only probe still runs.
 2. **Computers:** ListMachines. Use desktops only (phones can't run the tools). If none is registered or connected, say: "Install the Grok Bot desktop app on the computer that runs T3 Code, sign in, and tell me when it shows up," then stop.
 3. **Each connected desktop, in parallel**, run the read-only probe for its OS. It never opens token or secret files, and its file list leaves out `token`, `listen.json` and logs. If memory already names a tools folder, add it to the probe's folder list.
    macOS / Linux (zsh-safe):
@@ -34,8 +34,7 @@ The file must be a PNG under 5 MB whose sha256 is `ae44bdac0842f21d74b7cc93975af
    [ -f "$H/userdata/server-runtime.json" ] && echo "t3runtime=yes"; [ -x "$H/bin/t3" ] && echo "t3cli=yes"
    [ -d /Applications ] && find /Applications -maxdepth 1 -name 'T3 Code*.app' 2>/dev/null
    if [ "$(uname -s)" = Darwin ] && [ "$(command -v python3)" = /usr/bin/python3 ] && ! xcode-select -p >/dev/null 2>&1; then echo "python=missing (macOS stub)"; elif command -v python3 >/dev/null; then echo "python=$(python3 -c 'import sys;print("%d.%d"%sys.version_info[:2])')"; else echo "python=missing"; fi
-   launcher="$HOME/t3-tots/t3node.py"
-   if [ -f "$launcher" ] && v=$(python3 "$launcher" --version 2>/dev/null); then echo "node=$v (launcher)"; elif n=$(command -v node); then echo "node=$("$n" -v) (PATH)"; else echo "node=missing"; fi
+   command -v node >/dev/null && echo "node=$(node -v)" || echo "node=missing"
    for d in "$HOME/t3-tots"; do [ -d "$d" ] && echo "tools=$(t "$d"): $(ls "$d" | grep -vE '^(token|listen\.json)$|\.log$' | tr '\n' ' ')"; done; true; }; f
    ```
    Windows (PowerShell):
@@ -44,16 +43,8 @@ The file must be a PNG under 5 MB whose sha256 is `ae44bdac0842f21d74b7cc93975af
    foreach ($d in 'userdata','dev') { if (Test-Path "$H\$d\statev2.sqlite") { "t3data=$d" } }
    if (Test-Path "$H\userdata\server-runtime.json") { 't3runtime=yes' }; if (Test-Path "$H\bin\t3.cmd") { 't3cli=yes' }
    $v = $null; try { $v = py -3 -c "import sys;print('%d.%d'%sys.version_info[:2])" 2>$null } catch {}; if ($v) { "python=$v (py -3)" } else { try { $v = python -c "import sys;print('%d.%d'%sys.version_info[:2])" 2>$null } catch {}; if ($v) { "python=$v (python)" } else { 'python=missing' } }
-   $launcher = "$env:USERPROFILE\t3-tots\t3node.py"
-   $nodeVersion = if (Test-Path -LiteralPath $launcher) {
-     if (Get-Command py -ErrorAction SilentlyContinue) { py -3 $launcher --version 2>$null }
-     elseif (Get-Command python -ErrorAction SilentlyContinue) { python $launcher --version 2>$null }
-   }
-   if ($nodeVersion) { "node=$nodeVersion (launcher)" } else {
-     $pathNode = Get-Command node.exe -ErrorAction SilentlyContinue
-     if ($pathNode) { "node=$(& $pathNode.Source -v) (PATH)" } else { 'node=missing' }
-   }
-   foreach ($t in "$env:USERPROFILE\t3-tots") { if (Test-Path $t) { "tools=$t`: $((Get-ChildItem $t -Name | Where-Object { $_ -notmatch '^(token|listen\.json)$|\.log$' }) -join ' ')" } }
+   try { "node=$(node -v)" } catch { 'node=missing' }
+   foreach ($t in "$env:USERPROFILE\t3-tots") { if (Test-Path $t) { $ts = $t.Replace($env:USERPROFILE, '~'); "tools=$ts`: $((Get-ChildItem $t -Name | Where-Object { $_ -notmatch '^(token|listen\.json)$|\.log$' }) -join ' ')" } }
    ```
 4. Work out defaults: tools folder = the one in memory or found by the probe, else `~/t3-tots` (Windows `%USERPROFILE%\t3-tots`); name and timezone = what you already know about the user. The projects folder comes later from `t3q.py projects`.
 
@@ -73,7 +64,7 @@ Don't ask anything else. Name, timezone and projects folder use the defaults unl
 - Without Python: status, waiting, health and usage are unavailable on that computer. Without Node: no threads, follow-ups, reports or digests. Say so and continue with what works.
 
 ## 3. On yes
-1. Install: t3-install-tools "Install on a computer" for each computer with T3 data (every file verified by sha256). Select the absolute Node 22+ executable in that step if it was installed separately from PATH.
+1. Install: t3-install-tools "Install on a computer" for each computer with T3 data (every file verified by sha256).
 2. Token (only if they didn't say read-only, and only where `t3runtime=yes`; otherwise ask them to open T3 Code first): t3-tots-rules "Token", then `t3ctl projects` must list projects. Fill in the token date and expiry in the tools folder's `README.md` (t3-install-tools "README").
 3. Verify each computer and fix anything red before moving on: `t3q.py health`, `t3q.py projects` (its "projects folder guess" becomes the default projects folder), `t3ctl projects` (if token). If `t3ctl` prints `NODE_TOO_OLD`, give the Node line above.
 4. **Full skills and bot-side checks, second pass** (box and skill library only, no extra yes: these are the user's own T3 Tots skills): do every check under t3-install-tools "After an update" again, in case section 1 couldn't (no network then). No skill may be left a placeholder, so none is downloaded from GitHub during normal use. Save the note "T3 Tots bot-side checks done for <tag>". If anything was saved in either pass, say it in one line ("Saved my full skills").
@@ -98,11 +89,11 @@ This bot ships with seven routines, all paused. Show the other six in one multi-
 - **Daily digest**: weekdays at 9:00 AM
 - **Weekly wrap-up**: Fridays at 5:00 PM
 - **Waiting-on-you check**: weekdays at 11:00 AM and 4:00 PM
-- **Weekly health check**: Mondays at 10:00 AM (disk scan about once a month)
+- **Weekly health check**: Mondays at 10:00 AM (disk scan about once a month, or as often as you ask)
 - **Out-of-date check**: Wednesdays at 10:00 AM
 - **Weekly usage estimate**: Mondays at 9:30 AM
 - **T3 Tots weekly update**: Sundays at 10:00 AM (set by the update question above; not in this card)
-This list is the one place for the routine names and times; other skills point here. Weekly health check runs t3-checkup every Monday, and runs the t3-cleanup scan only when the last scan is 25 or more days old. T3 Tots weekly update runs t3-install-tools "Weekly update run". Out-of-date check only reports T3 Code, AI and dev tools (t3-update).
+This list is the one place for the routine names and times; other skills point here. Weekly health check runs t3-checkup every Monday, and runs the t3-cleanup scan only when the last scan is old enough for the "Disk scan" memory note (weekly: 6 or more days; monthly, or no note: 25 or more days; another interval: that many days less one). T3 Tots weekly update runs t3-install-tools "Weekly update run". Out-of-date check only reports T3 Code, AI and dev tools (t3-update).
 Lead line: "I can also send these on a schedule. Pick any you want on; you can change this any time."
 On the answer: save one memory note "Routines on: <names>" (or "Routines on: none"), resume the picked routines, and leave the rest of these six paused (pause any of the six that are still active). This answer never touches T3 Tots weekly update: the update question set it. Confirm in one line with the times. If the user asks for another time, change only that routine's schedule.
 Later, "turn on <routine>" / "turn off <routine>" / "move <routine> to <time>" resumes, pauses or reschedules that routine and updates the "Routines on" note. Never create a second copy of a shipped routine.

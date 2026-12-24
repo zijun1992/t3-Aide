@@ -1,7 +1,8 @@
 // Bots and subscriptions: who gets which events, and that one bot's trouble never reaches another.
 // Live tests run the real t3listen against the stand-in T3 server and one webhook per bot (tests/fake-t3.js).
-require("./node-version");
-const test = require("node:test");
+const { describe, test: rawTest } = require("node:test");
+const suite = [];
+const test = (...a) => suite.push(a);
 const assert = require("node:assert/strict");
 const path = require("path");
 const l = require(path.join(__dirname, "..", "tools", "t3listen"));
@@ -174,13 +175,13 @@ test("bots, live: a change to listen.json is picked up while running; a broken f
   const f = await startFake();
   try {
     const site = await f.addHook();
-    f.start(); await f.waitFor(() => /watching 0 threads/.test(f.out), 8000, "first snapshot");
-    await sleep(2500); // the file watcher compares modification times
+    f.start([], { T3LISTEN_WATCH_MS: "200" }); await f.waitFor(() => /watching 0 threads/.test(f.out), 8000, "first snapshot");
+    await sleep(350);
     f.writeConfig({ main: { skip: [{ projects: P1 }] }, bots: { site: { url: site.url, only: [{ projects: P1 }] } } });
     await f.waitFor(() => /listen\.json changed: 1 extra bot/.test(f.out), 9000, "the reload");
     await finish(f, "A", "p1", "failed");
     await f.waitFor(() => site.posts.length === 1, 8000, "the new bot's event");
-    require("fs").writeFileSync(path.join(f.dir, "listen.json"), '{ "url": "http://127.0.0.1:1/x", "bots": {'); // a typo while editing by hand
+    require("fs").writeFileSync(path.join(f.dir, "listen.json"), '{ "url": "http://127.0.0.1:1/x", "bots": {');
     await f.waitFor(() => /listen\.json changed but can't be used \(it is not valid JSON\); keeping the bots and rules from before/.test(f.out), 9000, "the refusal");
     await finish(f, "B", "p1", "failed");
     await f.waitFor(() => site.posts.length === 2, 8000, "the bot is still there"); await sleep(300);
@@ -191,14 +192,14 @@ test("bots, live: a change to listen.json is picked up while running; a broken f
 test("bots, live: a slow bot doesn't hold up the main bot or the live stream", async () => {
   const f = await startFake();
   try {
-    const site = await f.addHook(); site.status = () => ({ status: 200, delayMs: 4000 });
+    const site = await f.addHook(); site.status = () => ({ status: 200, delayMs: 1200 });
     f.writeConfig({ bots: { site: { url: site.url, only: [{ projects: P1 }] } } });
     f.start(); await f.waitFor(() => /watching 0 threads/.test(f.out), 8000, "first snapshot");
     const t0 = Date.now();
     await finish(f, "A", "p1", "failed"); await finish(f, "B", "p1", "failed"); await finish(f, "C", "p2", "failed");
-    await f.waitFor(() => f.posts.length === 3, 3000, "the main bot got all three while the slow bot was still answering its first");
-    assert.ok(Date.now() - t0 < 3500, `took ${Date.now() - t0} ms`);
-    await f.waitFor(() => site.posts.length === 2, 15000, "the slow bot still gets both, in order");
+    await f.waitFor(() => f.posts.length === 3, 2000, "the main bot got all three while the slow bot was still answering its first");
+    assert.ok(Date.now() - t0 < 1500, `took ${Date.now() - t0} ms`);
+    await f.waitFor(() => site.posts.length === 2, 10000, "the slow bot still gets both, in order");
     assert.deepEqual(site.posts.map((e) => e.runId), ["A1", "B1"]);
   } finally { await f.close(); }
 });
@@ -234,19 +235,19 @@ test("bots, live: with failure waves, a failure the main bot couldn't take stays
 test("rules: a rule with a mistyped key or with nothing in it is refused, never read as everything", () => {
   const bot = (rule) => ({ bots: { site: { url: "https://a.example/h", only: [rule] } } });
   assert.throws(() => l.compileRouting(bot({ project: ["p1"] })), /has "project"/);
-  assert.throws(() => l.compileRouting(bot({})), /must name "projects" and\/or "events"/);
+  assert.throws(() => l.compileRouting(bot({})), /must name "projects", "events" and\/or "threads"/);
   assert.throws(() => l.compileRouting({ main: { skip: [{}] } }), /must name/);
 });
 test("bots, live: an event still waiting its turn for a bot is not sent once that bot is removed", async () => {
   const f = await startFake();
   try {
-    const site = await f.addHook(); site.status = () => ({ status: 200, delayMs: 2500 });
+    const site = await f.addHook(); site.status = () => ({ status: 200, delayMs: 1200 });
     f.writeConfig({ bots: { site: { url: site.url, only: [{ projects: P1 }] } } });
-    f.start(); await f.waitFor(() => /watching 0 threads/.test(f.out), 8000, "first snapshot");
+    f.start([], { T3LISTEN_WATCH_MS: "200" }); await f.waitFor(() => /watching 0 threads/.test(f.out), 8000, "first snapshot");
     await finish(f, "A", "p1", "failed"); await finish(f, "B", "p1", "failed");
     await f.waitFor(() => f.posts.length === 2, 5000, "the main bot got both");
     f.writeConfig({});
-    await f.waitFor(() => /bot "site" is no longer in listen\.json/.test(f.out), 8000, "the reload"); await sleep(4000);
+    await f.waitFor(() => /bot "site" is no longer in listen\.json/.test(f.out), 8000, "the reload"); await sleep(1500);
     assert.equal(site.hits, 1, "only the POST already on its way when the bot was removed");
   } finally { await f.close(); }
 });
@@ -263,7 +264,7 @@ test("bots, live: a new main webhook in listen.json is used by the running liste
   const f = await startFake();
   try {
     const moved = await f.addHook();
-    f.start(); await f.waitFor(() => /watching 0 threads/.test(f.out), 8000, "first snapshot");
+    f.start([], { T3LISTEN_WATCH_MS: "200" }); await f.waitFor(() => /watching 0 threads/.test(f.out), 8000, "first snapshot");
     await finish(f, "A", "p1"); await f.waitFor(() => f.posts.length === 1, 5000, "the first finish at the first webhook");
     f.writeConfig({ url: moved.url });
     await f.waitFor(() => /listen\.json changed/.test(f.out), 8000, "the reload");
@@ -271,3 +272,84 @@ test("bots, live: a new main webhook in listen.json is used by the running liste
     assert.deepEqual([runIds(f.posts), runIds(moved.posts)], [["A1"], ["B1"]]);
   } finally { await f.close(); }
 });
+test("rules: threads picks threads T3 Tots started, or every other thread", () => {
+  const routing = l.compileRouting({ main: { skip: [{ threads: "others" }] }, bots: { team: { url: "https://a.example/h", only: [{ threads: "others", events: ["failed"] }] } } });
+  assert.equal(l.routeNames(routing, "p1", "questions", true).join(","), "main");
+  assert.equal(l.routeNames(routing, "p1", "questions", false).join(","), "");
+  assert.equal(l.routeNames(routing, "p1", "failed", false).join(","), "team");
+  assert.equal(l.routeNames(l.compileRouting({}), "p1", "finished", false).join(","), "main");
+  assert.throws(() => l.compileRouting({ main: { skip: [{ threads: "grok" }] } }), /main\.skip\[0\]\.threads must be "tots"/);
+  assert.throws(() => l.compileRouting({ main: { skip: [{ thread: "tots" }] } }), /has "thread"/);
+});
+test("bots, live: --threads others keeps T3 Tots threads and their subagents, drops user forks and other threads", async () => {
+  const f = await startFake();
+  try {
+    require("fs").writeFileSync(path.join(f.dir, "started-here.json"), JSON.stringify({ T: isoNow() }));
+    f.writeConfig({ main: { skip: [{ threads: "others" }] } });
+    f.start(); await f.waitFor(() => /watching 0 threads/.test(f.out), 8000, "first snapshot");
+    const sub = "thread:delegated-task:S";
+    f.setThread({ id: sub, title: "Sub-task", status: "idle", projectId: "p1", lineage: { parentThreadId: "T", relationshipToParent: "subagent" } });
+    f.update({ ...busy(sub, "p1"), lineage: { parentThreadId: "T", relationshipToParent: "subagent" } }, running(sub)); await sleep(150);
+    f.update({ ...failed(sub, "p1"), lineage: { parentThreadId: "T", relationshipToParent: "subagent" } }, failRun(sub));
+    const forked = "thread-forked-by-user";
+    f.setThread({ id: forked, title: "User fork", status: "idle", projectId: "p1", lineage: { parentThreadId: "T", relationshipToParent: "fork" } });
+    f.update({ ...busy(forked, "p1"), lineage: { parentThreadId: "T", relationshipToParent: "fork" } }, running(forked)); await sleep(150);
+    f.update({ ...done(forked, "p1"), lineage: { parentThreadId: "T", relationshipToParent: "fork" } }, doneRun(forked));
+    await finish(f, "T", "p1"); await finish(f, "U", "p1"); await finish(f, "V", "p1", "failed");
+    await f.waitFor(() => f.posts.length === 2, 9000, "the T3 Tots thread and its sub-task"); await sleep(600);
+    assert.deepEqual(runIds(f.posts), ["T1", `${sub}1`]);
+    assert.equal(f.count(/no bot is subscribed: thread\.finished/), 2, "the user fork and other thread finishes go to nobody");
+    assert.equal(f.count(/no bot is subscribed: thread\.failed/), 1);
+  } finally { await f.close(); }
+});
+test("bot commands: a leftover lock from an interrupted edit is recovered", async () => {
+  const fs = require("node:fs"), f = await startFake();
+  try {
+    const lock = path.join(f.dir, "listen.json.lock");
+    fs.mkdirSync(lock);
+    fs.utimesSync(lock, 1, 1);
+    const r = await f.cli(["bot", "add", "team", "--everything"], "https://hooks.example/team\nAuthorization: Bearer fixture\n");
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(fs.existsSync(lock), false);
+  } finally { await f.close(); }
+});
+
+test("bot commands: two concurrent adds both persist", async () => {
+  const f = await startFake();
+  try {
+    const cp = require("child_process");
+    const add = (name) => new Promise((resolve) => {
+      const c = cp.spawn(process.execPath, [path.join(f.dir, "t3listen"), "bot", "add", name, "--everything"], { env: { ...process.env, T3_HOME: path.join(f.dir, "t3") }, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, timeout: 10000 });
+      let out = ""; c.stdout.on("data", (d) => (out += d)); c.stderr.on("data", (d) => (out += d));
+      c.on("close", (status) => resolve({ status, out }));
+      setTimeout(() => { try { c.stdin.end(`https://hooks.example/${name}\nAuthorization: Bearer key-${name}-123456\n`); } catch {} }, 300);
+    });
+    const [a, b] = await Promise.all([add("alpha"), add("beta")]);
+    assert.equal(a.status, 0, a.out); assert.equal(b.status, 0, b.out);
+    const conf = JSON.parse(require("fs").readFileSync(path.join(f.dir, "listen.json"), "utf8"));
+    assert.ok(conf.bots.alpha && conf.bots.beta, `both bots persisted (got: ${JSON.stringify(Object.keys(conf.bots || {}))})`);
+  } finally { await f.close(); }
+});
+
+test("bot commands: --threads works for subscribe, unsubscribe, bot add, and ALREADY_SUBSCRIBED hint", async () => {
+  const f = await startFake();
+  try {
+    const out = (r) => `${r.stdout}${r.stderr}`, conf = () => JSON.parse(require("fs").readFileSync(path.join(f.dir, "listen.json"), "utf8"));
+    let r = await f.cli(["unsubscribe", "main", "--threads", "others"]); assert.equal(r.status, 0, out(r));
+    assert.match(r.stdout, /^main: gets everything; not every event from every project in threads T3 Tots didn't start\n/);
+    assert.deepEqual(conf().main.skip, [{ threads: "others" }]);
+    r = await f.cli(["unsubscribe", "main", "--threads", "others"]); assert.equal(r.status, 0, out(r));
+    assert.equal(conf().main.skip.length, 1);
+    r = await f.cli(["subscribe", "main", "--events", "failed"]); assert.equal(r.status, 1, out(r));
+    assert.match(out(r), /ALREADY_SUBSCRIBED[\s\S]*--project, --events and --threads/);
+    r = await f.cli(["bot", "add", "mine", "--threads", "tots"], "https://a.example/h\n\n"); assert.equal(r.status, 0, out(r));
+    assert.deepEqual(conf().bots.mine.only, [{ threads: "tots" }]);
+    for (const args of [["unsubscribe", "main", "--threads"], ["unsubscribe", "main", "--threads", "grok"], ["subscribe", "main", "--threads=all"]]) {
+      r = await f.cli(args); assert.equal(r.status, 1, args.join(" ")); assert.match(out(r), /^USAGE: --threads takes tots/, args.join(" "));
+    }
+    r = await f.cli(["subscribe", "main", "--threads", "others"]); assert.equal(r.status, 0, out(r));
+    assert.match(r.stdout, /^main: gets everything\n/); assert.deepEqual(conf().main.skip, []);
+  } finally { await f.close(); }
+});
+
+describe("t3listen-bots", { concurrency: 4 }, () => { for (const a of suite) rawTest(...a); });

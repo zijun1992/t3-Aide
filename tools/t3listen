@@ -4,58 +4,52 @@
 // projects listed in autoresume.json, or in threads T3 Tots started, get T3's "Resume at reset" armed, see autoResumeSet),
 // by POSTing JSON to the webhook in listen.json. No polling: it follows T3's live event stream. Needs Node 22+.
 // The webhook URL and headers live only in listen.json next to this script and are never printed.
-const fs = require("fs"), path = require("path"), os = require("os"), crypto = require("crypto"), cp = require("child_process"), vm = require("vm"), net = require("net");
-const { setTimeout: sleepUntil } = require("node:timers/promises");
-const { pickThread, idLike, lookupThread } = (() => { try { return require("./thread-match"); } catch (e) { // same rules as t3ctl; see tools/thread-match.js
+const fs = require("fs"), path = require("path"), os = require("os"), crypto = require("crypto"), cp = require("child_process"), vm = require("vm");
+const { setTimeout: sleepUntil } = require("timers/promises");
+const { threadPath, recentThread, holdsRequestCard, holdsRunsAfter, holdsRunEnd, holdsRunsSince, withFileLock, LIVE_RUN, pickThread, idLike, lookupThread, canonicalHost, validateRuntime, RED, clean, cleanEvent: sharedCleanEvent } = (() => { try { return require("./thread-match"); } catch (e) { // same rules as t3ctl; see tools/thread-match.js
   if (e.code !== "MODULE_NOT_FOUND") throw e;
   console.error("TOOLS_INCOMPLETE: thread-match.js must be next to t3listen. Reinstall the tools (t3-install-tools)."); process.exit(1);
 } })();
-const { writePrivate, appendPrivate } = (() => { try { return require("./private-file"); } catch (e) {
-  if (e.code !== "MODULE_NOT_FOUND") throw e;
-  console.error("TOOLS_INCOMPLETE: private-file.js must be next to t3listen. Reinstall the tools (t3-install-tools)."); process.exit(1);
-} })();
-const { RED, clean, cleanEvent, redact: redactText } = (() => { try { return require("./redact"); } catch (e) {
-  if (e.code !== "MODULE_NOT_FOUND") throw e;
-  console.error("TOOLS_INCOMPLETE: redact.js must be next to t3listen. Reinstall the tools (t3-install-tools)."); process.exit(1);
-} })();
-const HOME = os.homedir(), DIR = __dirname, CONF = path.join(DIR, "listen.json"), HERE = path.join(DIR, "answered-here.json"), STATE = path.join(DIR, "listen-state.json"), LOG = path.join(DIR, "listen.log"), PID = path.join(DIR, "listen.pid");
+const HOME = os.homedir(), DIR = __dirname, CONF = path.join(DIR, "listen.json"), HERE = path.join(DIR, "answered-here.json"), STATE = path.join(DIR, "listen-state.json"), ALIVE = path.join(DIR, "listen-alive"), CHECK_IN = "listen-check-in-", isCheckIn = (name) => /^listen-check-in-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(name), LOG = path.join(DIR, "listen.log"), PID = path.join(DIR, "listen.pid");
 const LABEL = process.env.T3LISTEN_LABEL || "com.t3tots.listen", TASK = process.env.T3LISTEN_LABEL || "T3 Tots listener";
 const argv = process.argv.slice(2), cmd = argv[0] && !argv[0].startsWith("--") ? argv[0] : "run", flag = (f) => argv.includes(f);
 const optv = (f) => { // --key value or --key=value, like t3ctl
   const eq = argv.find((a) => a.startsWith(f + "=")); if (eq !== undefined) return eq.slice(f.length + 1) || undefined;
   const i = argv.indexOf(f); return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[i + 1] : undefined; };
 const DRY = flag("--dry-run"), ONCE = flag("--once"), TOLOG = flag("--log"), VERBOSE = flag("--verbose");
-const supervisorPid = Number(optv("--supervised-worker"));
-if (require.main === module && Number.isInteger(supervisorPid) && supervisorPid > 0 && process.channel) {
-  const stop = () => process.exit(0);
-  process.once("disconnect", stop);
-  process.channel.unref();
-  // A forced Windows termination may leave the inherited pipe open. Also verify
-  // the parent process so a worker can't outlive its supervisor.
-  if (!processAlive(supervisorPid)) stop();
-  setInterval(() => { if (!processAlive(supervisorPid)) stop(); }, 1000).unref();
-}
+let logBytes = null, heldLines = "", heldLinesTimer = null;
+const logLine = (a) => `${new Date().toISOString()} ${a.join(" ")}`;
 function log(...a) {
-  const line = `${new Date().toISOString()} ${a.join(" ")}`;
-  if (!TOLOG) return console.log(line);
-  try { appendPrivate(LOG, line + "\n", { maxBytes: 1e6 }); } catch {}
+  if (!TOLOG) return console.log(logLine(a));
+  appendLog(logLine(a) + "\n");
 }
-if (require.main === module) {
-  const fatal = (kind) => {
-    // Exception payloads and stacks can include webhook credentials, headers or thread text.
-    const message = `LISTENER_FATAL: ${kind} (details redacted)`;
-    if (TOLOG) log(message);
-    try { fs.writeSync(2, message + "\n"); } finally { process.exit(1); }
-  };
-  process.on("uncaughtException", () => fatal("uncaught exception"));
-  process.on("unhandledRejection", () => fatal("unhandled rejection"));
+function logRoutine(...a) {
+  if (!TOLOG) return log(...a);
+  heldLines += logLine(a) + "\n";
+  if (!heldLinesTimer) heldLinesTimer = setTimeout(appendLog, LOG_HOLD_MS).unref();
 }
-const die = (code, msg) => { console.error(`${code}: ${msg}`); process.exit(1); };
+function appendLog(lines = "") {
+  clearTimeout(heldLinesTimer); heldLinesTimer = null;
+  const chunk = heldLines + lines; heldLines = "";
+  if (!chunk) return;
+  try {
+    if (logBytes === null) logBytes = fs.existsSync(LOG) ? fs.statSync(LOG).size : 0;
+    if (logBytes > 1e6) {
+      try {
+        const cur = fs.existsSync(LOG) ? fs.statSync(LOG).size : 0;
+        if (cur > 1e6) { fs.renameSync(LOG, LOG + ".1"); logBytes = 0; }
+        else logBytes = cur;
+      } catch {}
+    }
+    fs.appendFileSync(LOG, chunk, { mode: 0o600 });
+    logBytes += Buffer.byteLength(chunk);
+  } catch {}
+}
+const die = (code, msg) => { if (TOLOG) log(`${code}: ${msg}`); console.error(`${code}: ${msg}`); process.exit(1); };
 const listenCmd = (sub, platform = process.platform, dir = DIR) =>
   platform === "win32"
     ? `py -3 "${path.win32.join(dir, "t3node.py")}" t3listen ${sub}`
     : `python3 "${path.posix.join(dir, "t3node.py")}" t3listen ${sub}`;
-const NODE22_CMDS = new Set(["run", "setup", "test", "preview-finish", "install", "bots", "bot", "subscribe", "unsubscribe"]);
 function nodeVersionError(version = process.versions.node, hasWebSocket = typeof WebSocket !== "undefined", hasFetch = typeof fetch !== "undefined", sub = cmd, platform = process.platform, dir = DIR) {
   const cleanVer = String(version || "").replace(/^v/, "");
   const major = Number(cleanVer.split(".")[0]);
@@ -68,6 +62,8 @@ function requireNode22(sub = cmd) {
   const msg = nodeVersionError(process.versions.node, typeof WebSocket !== "undefined", typeof fetch !== "undefined", sub);
   if (msg) die("NODE_TOO_OLD", msg);
 }
+if (["install", "uninstall", "status"].includes(cmd) && process.env.T3LISTEN_LABEL && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(process.env.T3LISTEN_LABEL))
+  die("BAD_LABEL", `T3LISTEN_LABEL ${JSON.stringify(process.env.T3LISTEN_LABEL)} is not a plain label (letters, digits, dot, dash, underscore; max 64 chars)`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const readJSON = (f, d) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return d; } };
 function fetchWithTimeout(url, options, send = fetch, defaultMs = 20000) {
@@ -75,6 +71,28 @@ function fetchWithTimeout(url, options, send = fetch, defaultMs = 20000) {
   const signal = AbortSignal.timeout(Number.isInteger(ms) && ms > 0 && ms <= 2147483647 ? ms : defaultMs);
   return send(url, { ...options, signal });
 }
+function makeJsonCache() {
+  let cached = {}, cacheKey = null, cacheFile = null;
+  return function readCached(file) {
+    if (file !== cacheFile) { cached = {}; cacheKey = null; cacheFile = file; }
+    let st;
+    try { st = fs.statSync(file); } catch { cached = {}; cacheKey = null; return cached; }
+    const key = `${st.ino}:${st.mtimeMs}:${st.size}`;
+    if (key === cacheKey) return cached;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) cached = parsed;
+    } catch {}
+    cacheKey = key;
+    return cached;
+  };
+}
+const posEnv = (name, fallback) => { const v = +process.env[name]; return Number.isFinite(v) && v > 0 ? v : fallback; };
+const DOWN_FIRST_MS = posEnv("T3LISTEN_DOWN_FIRST_MS", 5000), DOWN_RETRY_MS = posEnv("T3LISTEN_DOWN_RETRY_MS", 20000);
+const FLUSH_MS = posEnv("T3LISTEN_FLUSH_MS", 5000), RETRY_MS = posEnv("T3LISTEN_RETRY_MS", 60000);
+const LAG_LOOK_MS = posEnv("T3LISTEN_LAG_MS", 15000), LAG_STEP_MS = posEnv("T3LISTEN_LAG_STEP_MS", 1500);
+const SAVE_GAP_MS = posEnv("T3LISTEN_SAVE_GAP_MS", 100), LOG_HOLD_MS = posEnv("T3LISTEN_LOG_HOLD_MS", 60000);
+const WATCH_MS = posEnv("T3LISTEN_WATCH_MS", 2000), RECONNECT_MS = posEnv("T3LISTEN_RECONNECT_MS", 2000);
 
 // ---------- config ----------
 // minutes after which an old request is skipped at startup; missing or unreadable means the documented 1440 (a day), 0 turns it off
@@ -160,24 +178,25 @@ const reliability = (c) => ({ catchUpMinutes: numOr(c.catchUpMinutes, CATCH_UP_M
 // listen.json "url" and "headers" are the main bot. "bots" adds more webhooks. Every bot, the main one included, follows one rule:
 // it gets an event unless it has "only" rules and none matches, or one of its "skip" rules matches. A rule names projects (T3 ids),
 // event groups, or both. No rules means everything, which is how the main bot starts. An event no bot wants is sent to nobody.
-const EVENT_GROUPS = ["questions", "approvals", "finished", "cancelled", "failed"];
+const EVENT_GROUPS = ["questions", "approvals", "finished", "cancelled", "failed"], THREAD_KINDS = ["tots", "others"], RULE_PARTS = ["projects", "events", "threads"];
 const eventGroup = (e) => e.event === "thread.finished" ? "finished" : e.event === "thread.cancelled" ? "cancelled" : /^thread\.failed/.test(e.event) ? "failed"
   : /^request\./.test(e.event) ? (e.kind === "user_input" ? "questions" : "approvals") : null;
 const BOT_NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/i;
 const hookUrlOk = (u) => /^https:\/\//.test(u || "") || /^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(u || "");
 function compileRule(r, where) {
-  if (!r || typeof r !== "object" || Array.isArray(r)) throw new Error(`${where} must be an object with "projects" and/or "events"`);
-  const odd = Object.keys(r).find((k) => k !== "projects" && k !== "events"); if (odd !== undefined) throw new Error(`${where} has "${String(odd).slice(0, 40)}"; a rule takes "projects" and/or "events"`);
-  if (r.projects === undefined && r.events === undefined) throw new Error(`${where} must name "projects" and/or "events"`);
+  if (!r || typeof r !== "object" || Array.isArray(r)) throw new Error(`${where} must be an object with "projects", "events" and/or "threads"`);
+  const odd = Object.keys(r).find((k) => !RULE_PARTS.includes(k)); if (odd !== undefined) throw new Error(`${where} has "${String(odd).slice(0, 40)}"; a rule takes "projects", "events" and/or "threads"`);
+  if (RULE_PARTS.every((k) => r[k] === undefined)) throw new Error(`${where} must name "projects", "events" and/or "threads"`);
+  if (r.threads !== undefined && !THREAD_KINDS.includes(r.threads)) throw new Error(`${where}.threads must be "tots" (threads T3 Tots started) or "others"`);
   const projects = r.projects === undefined ? null : [].concat(r.projects).map((x) => (x && typeof x === "object" ? x.id : x));
   if (projects && (!projects.length || projects.some((x) => typeof x !== "string" || !x))) throw new Error(`${where}.projects must list project ids`);
   const events = r.events === undefined ? null : [].concat(r.events);
   const bad = (events || []).find((x) => !EVENT_GROUPS.includes(x)); if (bad !== undefined) throw new Error(`${where}.events has "${bad}"; use ${EVENT_GROUPS.join(", ")}`);
   if (events && !events.length) throw new Error(`${where}.events must not be empty`);
-  return { projects, events };
+  return { projects, events, threads: r.threads || null };
 }
 const compileRules = (o, where) => ({ only: [].concat((o && o.only) || []).map((r, i) => compileRule(r, `${where}.only[${i}]`)), skip: [].concat((o && o.skip) || []).map((r, i) => compileRule(r, `${where}.skip[${i}]`)) });
-function compileRouting(c) { // -> { main: { only, skip }, bots: { name: { url, headers, only, skip } } }; throws with a message that never holds a URL or key
+function compileRouting(c) {
   const bots = {};
   for (const [name, b] of Object.entries((c && c.bots) || {})) {
     if (!BOT_NAME.test(name) || name.toLowerCase() === "main") throw new Error(`bots: "${String(name).slice(0, 40)}" is not a usable bot name (letters, digits, - and _; "main" is taken)`);
@@ -186,9 +205,10 @@ function compileRouting(c) { // -> { main: { only, skip }, bots: { name: { url, 
   }
   return { main: compileRules(c && c.main, "main"), bots };
 }
-const ruleHits = (r, projectId, group) => (!r.projects || r.projects.includes(projectId)) && (!r.events || r.events.includes(group));
-const botWants = (b, projectId, group) => (!b.only.length || b.only.some((r) => ruleHits(r, projectId, group))) && !b.skip.some((r) => ruleHits(r, projectId, group));
-const routeNames = (routing, projectId, group) => [...(botWants(routing.main, projectId, group) ? ["main"] : []), ...Object.keys(routing.bots).filter((n) => botWants(routing.bots[n], projectId, group))];
+const ruleHits = (r, projectId, group, tots) => (!r.projects || r.projects.includes(projectId)) && (!r.events || r.events.includes(group)) && (!r.threads || r.threads === (tots ? "tots" : "others"));
+const botWants = (b, projectId, group, tots) => (!b.only.length || b.only.some((r) => ruleHits(r, projectId, group, tots))) && !b.skip.some((r) => ruleHits(r, projectId, group, tots));
+const routeNames = (routing, projectId, group, tots = false) => [...(botWants(routing.main, projectId, group, tots) ? ["main"] : []), ...Object.keys(routing.bots).filter((n) => botWants(routing.bots[n], projectId, group, tots))];
+const routingUsesThreads = (routing) => [routing.main, ...Object.values(routing.bots)].some((b) => [...b.only, ...b.skip].some((r) => !!r.threads));
 const configRouting = (c) => { try { return compileRouting(c); } catch (err) { die("BAD_LISTEN_CONFIG", `listen.json ${err.message}`); } };
 function watchdogTimeout(minutes, env = process.env) {
   const valid = (ms) => Number.isInteger(ms) && ms > 0 && ms <= 2147483647;
@@ -203,7 +223,34 @@ function loadConfig() {
   return { url: c.url, headers: c.headers || {}, machine: c.machine || os.hostname().replace(/\.local$/, ""), approvals: c.approvals === true || flag("--approvals"),
     skipStaleMinutes: staleMinutes(c.skipStaleMinutes), watchdogMs: watchdogTimeout(c.watchdogMinutes), filters: configFilters(c.filters), routing: configRouting(c), ...reliability(c), ...configPresence(c) };
 }
-
+function winUserSid() {
+  try {
+    const out = cp.execFileSync("whoami", ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+    const m = out.match(/S-1-\d+(?:-\d+)+/);
+    return m ? `*${m[0]}` : null;
+  } catch { return null; }
+}
+let winPrincipal;
+function lockDown(f, folder = false) {
+  if (process.platform !== "win32") { fs.chmodSync(f, folder ? 0o700 : 0o600); return; }
+  winPrincipal ??= winUserSid() || process.env.USERNAME;
+  if (!winPrincipal) { console.error(`note: couldn't restrict ${path.basename(f)} permissions (no user identity)`); return; }
+  try {
+    cp.execFileSync("icacls", [f, "/inheritance:r", "/grant:r", `${winPrincipal}:${folder ? "(OI)(CI)" : ""}F`], { stdio: "ignore", windowsHide: true, timeout: 5000 });
+  } catch { console.error(`note: couldn't restrict ${path.basename(f)} permissions (icacls)`); }
+}
+let stateTemp;
+function statePart() {
+  if (stateTemp) return stateTemp;
+  let dir = DIR;
+  if (process.platform === "win32") {
+    dir = path.join(DIR, ".listen-private");
+    fs.mkdirSync(dir, { recursive: true });
+    if (!fs.lstatSync(dir).isDirectory()) throw new Error("Invalid listener state folder");
+    lockDown(dir, true);
+  }
+  return stateTemp = path.join(dir, `${path.basename(STATE)}.${process.pid}.part`);
+}
 async function readHook(what) { // stdin: line 1 = webhook URL, then "Header-Name: value" lines (stops after an Authorization line, or at a blank line)
   const lines = [], rl = require("readline").createInterface({ input: process.stdin, output: process.stdin.isTTY ? process.stderr : undefined, terminal: !!process.stdin.isTTY });
   if (process.stdin.isTTY) process.stderr.write(`${what}: paste two lines from the routine panel, pressing Enter after each.\n  Line 1: Webhook URL starting https://\n  Line 2: Authorization header starting Authorization:\n`);
@@ -217,12 +264,17 @@ async function readHook(what) { // stdin: line 1 = webhook URL, then "Header-Nam
   const headers = {}; for (const l of lines) { const m = l.match(/^([A-Za-z0-9-]+):\s*(.+)$/); if (!m) die("BAD_HEADER", "header lines must look like 'Name: value'"); headers[m[1]] = m[2]; }
   return { url, headers };
 }
-function saveConf(c) { writePrivate(CONF, JSON.stringify(c, null, 1) + "\n"); }
+function saveConf(c) { const tmp = `${CONF}.${process.pid}.part`; fs.writeFileSync(tmp, JSON.stringify(c, null, 1) + "\n", { mode: 0o600 }); fs.renameSync(tmp, CONF); lockDown(CONF); }
+function editConfig(edit) {
+  return withFileLock(CONF, edit, { busy: () => die("CONFIG_BUSY", "Another command is editing listen.json. Try again shortly.") });
+}
 async function setup() {
   const { url, headers } = await readHook("T3 Tots listener setup");
-  const old = readJSON(CONF, {}), c = { ...old, url, headers, machine: optv("--machine") || old.machine || os.hostname().replace(/\.local$/, ""), approvals: old.approvals === true, skipStaleMinutes: old.skipStaleMinutes ?? 1440 };
-  saveConf(c);
-  console.log(`saved listen.json (url set, ${Object.keys(headers).length} header(s), machine "${c.machine}", approvals ${c.approvals ? "on" : "off"}). Test it with: ${listenCmd("test")}`);
+  return editConfig(() => {
+    const old = readJSON(CONF, {}), c = { ...old, url, headers, machine: optv("--machine") || old.machine || os.hostname().replace(/\.local$/, ""), approvals: old.approvals === true, skipStaleMinutes: old.skipStaleMinutes ?? 1440 };
+    saveConf(c);
+    console.log(`saved listen.json (url set, ${Object.keys(headers).length} header(s), machine "${c.machine}", approvals ${c.approvals ? "on" : "off"}). Test it with: ${listenCmd("test")}`);
+  });
 }
 
 // ---------- T3 connection (same discovery as t3ctl) ----------
@@ -234,42 +286,47 @@ function t3Dir() {
   const base = path.join(HOME, ".t3");
   return ["userdata", "dev"].map((d) => path.join(base, d)).find((d) => fs.existsSync(path.join(d, "server-runtime.json"))) || path.join(base, "userdata");
 }
-// server-runtime.json is untrusted input. The bearer token travels over plain HTTP, so only loopback is accepted
-// unless the user explicitly opts in to a remote host.
-const runtimeInt = (v) => (Number.isInteger(v) ? v : typeof v === "string" && /^\d+$/.test(v) ? +v : NaN);
-function canonicalHost(h) { // URL parsing accepts LOCALHOST and expanded IPv6; compare the normalized form, not the raw string
-  h = String(h).toLowerCase();
-  if (h === "localhost") return h;
-  if (net.isIP(h) === 6) { try { return new URL(`http://[${h}]`).hostname.replace(/^\[|\]$/g, ""); } catch {} }
-  return h;
-}
-function runtimeBase(rt) {
-  const port = runtimeInt(rt.port);
-  if (!(port >= 1 && port <= 65535)) die("BAD_RUNTIME", "server-runtime.json has no usable port; start T3 Code again.");
-  if (rt.pid !== undefined) { const pid = runtimeInt(rt.pid); if (!(pid >= 1 && pid <= 2 ** 31 - 1)) die("BAD_RUNTIME", "server-runtime.json has an unusable pid; start T3 Code again."); }
-  let h = rt.host === undefined || rt.host === null || rt.host === "" ? "127.0.0.1" : rt.host;
-  if (typeof h !== "string" || h.length > 64 || !/^[A-Za-z0-9.:-]+$/.test(h)) die("BAD_RUNTIME", "server-runtime.json has an unusable host; start T3 Code again.");
-  if (h === "0.0.0.0" || h === "::") h = "127.0.0.1";
-  h = canonicalHost(h);
-  const loopback = h === "localhost" || h === "::1" || (net.isIP(h) === 4 && h.startsWith("127."));
-  if (!loopback && process.env.T3_ALLOW_REMOTE !== "1" && !flag("--allow-remote")) die("T3_REMOTE_HOST", "server-runtime.json names a non-loopback host, and t3listen sends a bearer token over plain HTTP. Use a local T3 Code, or set T3_ALLOW_REMOTE=1 only on a trusted network.");
-  return `http://${h.includes(":") ? `[${h}]` : h}:${port}`;
-}
-function endpoint() {
-  const rt = readJSON(path.join(t3Dir(), "server-runtime.json"), null); if (!rt) return null;
-  const base = runtimeBase(rt);
+function endpoint({ waitOnError = false } = {}) {
+  const file = path.join(t3Dir(), "server-runtime.json");
+  if (!fs.existsSync(file)) return null;
+  let rt;
+  try { rt = JSON.parse(fs.readFileSync(file, "utf8")); }
+  catch {
+    const err = { code: "BAD_RUNTIME", message: "server-runtime.json is unreadable; start T3 Code again." };
+    if (waitOnError) return { error: err };
+    die(err.code, err.message);
+  }
+  const r = validateRuntime(rt, { allowRemote: process.env.T3_ALLOW_REMOTE === "1" || flag("--allow-remote"), tool: "t3listen" });
+  if (!r.ok) {
+    if (waitOnError) return { error: r };
+    die(r.code, r.message);
+  }
   let token = ""; try { token = fs.readFileSync(path.join(DIR, "token"), "utf8").trim(); } catch {}
-  return { base, H: { Authorization: "Bearer " + token, "x-t3-orchestration-protocol": "2" }, token };
+  return { base: r.base, H: { Authorization: "Bearer " + token, "x-t3-orchestration-protocol": "2" }, token };
 }
-async function threadSnap(ep, id) {
-  const r = await fetchWithTimeout(`${ep.base}/api/orchestration/threads/${encodeURIComponent(id)}`, { headers: ep.H });
+const wholeThread = () => false;
+async function threadSnap(ep, id, holds = wholeThread) {
+  const request = (p) => fetch(ep.base + p, { headers: ep.H, signal: AbortSignal.timeout(15000) });
+  const recent = holds === wholeThread ? null : await recentThread(request, id, holds);
+  if (recent) return recent;
+  const r = await request(threadPath(id));
   if (r.status === 404) return null; if (!r.ok) throw new Error(`thread fetch HTTP ${r.status}`); return (await r.json()).projection;
 }
 
 // ---------- request details (same shape as `t3ctl pending --json`) ----------
 const SKIP_KINDS = new Set(["dynamic_tool_call", "auth_refresh"]);
 // short context for the chat: the thread's last assistant text before the question (else the last user prompt), redacted and trimmed
-const trim = (t, n) => { t = clean(t).replace(/\s+/g, " ").trim(); return t.length > n ? t.slice(0, n - 1).trimEnd() + "…" : t; };
+function cleanEvent(v, k = "") {
+  const out = sharedCleanEvent(v, k);
+  if (!out || typeof out !== "object") return out;
+  if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) v[i] = out[i]; return v; }
+  if (v && typeof v === "object") { for (const key of Object.keys(v)) if (!Object.hasOwn(out, key)) delete v[key]; for (const key of Object.keys(out)) v[key] = out[key]; return v; }
+  return out;
+}
+const trim = (t, n) => {
+  const s = clean(t).replace(/\s+/g, " ").trim();
+  return s.length > n ? s.slice(0, n - 1).trimEnd() + "…" : s;
+};
 function contextOf(p, it) {
   const items = p.turnItems || [], end = it ? items.indexOf(it) : items.length; let user = null;
   for (let i = (end < 0 ? items.length : end) - 1; i >= 0; i--) {
@@ -280,11 +337,11 @@ function contextOf(p, it) {
   return user ? "Task: " + trim(user, 394) : null;
 }
 function requestInfo(p, r) {
-  const it = (p.turnItems || []).findLast((i) => i.requestId === r.id && (i.type === "user_input_request" || i.type === "approval_request"));
+  const it = (p.turnItems || []).find((i) => i.requestId === r.id && (i.type === "user_input_request" || i.type === "approval_request"));
   const o = { requestId: r.id, kind: r.kind, createdAt: r.createdAt, answerable: (r.responseCapability || {}).type !== "not_resumable" };
   try { const c = contextOf(p, it); if (c) o.context = c; } catch {}
   if (r.kind === "user_input") o.questions = ((it && it.questions) || []).map((q) => ({ id: q.id, header: q.header, question: q.question,
-    options: (q.options || []).map((x) => ({ label: x.label, description: x.description, ...(x.value !== undefined ? { value: x.value } : {}) })), multiSelect: !!q.multiSelect, allowCustomAnswer: q.allowCustomAnswer !== false, required: q.required !== false }));
+    options: (q.options || []).map((x) => ({ label: x.label, description: x.description, ...(x.value !== undefined ? { value: x.value } : {}) })), multiSelect: !!q.multiSelect, ...(q.multiSelect && q.minSelections ? { minSelections: q.minSelections } : {}), allowCustomAnswer: q.allowCustomAnswer !== false, required: q.required !== false }));
   else o.approval = { requestKind: (it && it.requestKind) || r.kind, prompt: (it && it.prompt) || null, reason: (it && it.reason) || null, appName: (it && it.appName) || null,
     options: (it && it.options && it.options.length ? it.options : [{ decision: "accept", label: "Allow" }, { decision: "decline", label: "Deny" }]).map((x) => ({ decision: x.decision, label: x.label, ...(x.warning ? { warning: x.warning } : {}) })) };
   return o;
@@ -296,12 +353,13 @@ function summary(e) {
   if (END_WORD[e.event]) { const d = e.durationSec, dur = d == null ? "" : ` after ${d >= 3600 ? `${Math.floor(d / 3600)}h ${Math.round((d % 3600) / 60)}m` : d >= 60 ? `${Math.round(d / 60)}m` : `${d}s`}`;
     return `T3 ${e.delegated ? "sub-task " : ""}thread ${where} ${END_WORD[e.event]} at ${e.completedAtLocal}${dur}${e.error ? `\nError: ${e.error}` : ""}${e.repeatsSuppressed ? `\n${e.repeatsSuppressed} repeat(s) of this thread's previous failure were held back since ${localTime(e.repeatsSince)}.` : ""}${e.usageLimit ? (e.autoResumeSet ? `\nUsage limit: auto-resume is set for ${e.resumeAtLocal || localTime(e.resumeAt)}.` : `\nUsage limit: not auto-resumed (${e.autoResumeNote || "unknown"}).`) : ""}${e.lastReply ? `\nLast reply: ${e.lastReply}` : ""}`; }
   if (e.event === "request.resolved") return `T3 ${e.kind === "user_input" ? "question" : "approval"} in ${where} is closed${e.answeredHere ? " (answered from chat)" : ""}: ${e.status}${e.answers ? " - " + Object.values(e.answers).map((v) => (Array.isArray(v) ? v.join(", ") : v)).join("; ") : e.decision ? " - " + e.decision : ""}`;
-  if (e.questions) return `T3 question in ${where}:\n${e.context ? `Context: ${e.context}\n` : ""}` + e.questions.map((q) => `${q.question}${q.multiSelect ? " (pick one or more)" : ""}\n` + q.options.map((x, i) => `  ${i + 1}. ${x.label}`).join("\n") + (q.allowCustomAnswer ? "\n  (or type an answer)" : "")).join("\n");
+  if (e.questions) return `T3 question in ${where}:\n${e.context ? `Context: ${e.context}\n` : ""}` + e.questions.map((q) => `${q.question}${q.multiSelect ? ` (pick ${q.minSelections ? `at least ${q.minSelections}` : "one or more"})` : ""}\n` + q.options.map((x, i) => `  ${i + 1}. ${x.label}`).join("\n") + (q.allowCustomAnswer ? "\n  (or type an answer)" : "")).join("\n");
   return `T3 approval in ${where}: ${e.approval.requestKind}${e.approval.prompt ? " - " + e.approval.prompt : ""}\n` + e.approval.options.map((x) => `  - ${x.label}`).join("\n");
 }
 
 // answered through `t3ctl answer` on this computer? (t3ctl writes answered-here.json before it responds)
-const answeredHere = (id) => { const m = readJSON(HERE, {}) || {}; return !!m[crypto.createHash("sha256").update(String(id)).digest("hex").slice(0, 16)]; };
+const loadHere = makeJsonCache();
+const answeredHere = (id) => { const m = loadHere(HERE); return Object.hasOwn(m, crypto.createHash("sha256").update(String(id)).digest("hex").slice(0, 16)); };
 
 // ---------- delivery ----------
 let C, queue = [], delivered = 0;
@@ -313,22 +371,21 @@ function rateLimitPause(status, body = "", retryAfter = null, now = Date.now()) 
   return Number.isFinite(asked) ? Math.min(Math.max(asked, 60000), 864e5) : RATE_LIMIT_PAUSE_MS;
 }
 const RETRYABLE = (st, body = "") => st === 408 || st === 429 || st >= 500 || /rate.?limit|too many|try again/i.test(body); // some webhook hosts send rate limits as 400
-function redact(s) { // never let the webhook URL, header values or embedded secrets reach the log
+function redact(s) { // never let the webhook URL or header values reach the log
   s = String(s || ""); const hooks = C ? [C, ...Object.values((C.routing && C.routing.bots) || {})] : [];
   const secrets = hooks.flatMap((h) => [h.url, ...Object.values(h.headers || {}).flatMap((v) => [v, ...String(v).split(/\s+/)])]).filter((v) => v && String(v).length > 7);
   for (const v of secrets.sort((a, b) => String(b).length - String(a).length)) s = s.split(String(v)).join("[redacted]");
-  return redactText(s).replace(/\s+/g, " ").trim().slice(0, 500);
+  return s.replace(/\s+/g, " ").trim().slice(0, 500);
 }
 // The shell stream has no client-focus signal, so ask the OS which app is in front and how long input has been idle.
 // Neither probe needs extra permissions or reads window titles or thread text. Linux has no probe: X11 and Wayland desktops share no way to ask.
 const MAC_PRESENCE = 'ObjC.import("AppKit"); ObjC.import("CoreGraphics"); JSON.stringify({t3: /^com\\.t3tools\\.t3code(?:\\.|$)/i.test(String($.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.js || "")), idleSeconds: $.CGEventSourceSecondsSinceLastEventType(1, 0xffffffff)})';
 const WIN_PRESENCE = [
   "$ErrorActionPreference='Stop'",
-  "Add-Type -Namespace T3Tots -Name Presence -MemberDefinition '[DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); [StructLayout(LayoutKind.Sequential)] public struct LastInput { public uint cb; public uint tick; } [DllImport(\"user32.dll\")] public static extern bool GetLastInputInfo(ref LastInput i); [DllImport(\"kernel32.dll\")] public static extern ulong GetTickCount64(); public static uint IdleMs(uint tick) { return unchecked((uint)GetTickCount64() - tick); }'",
-  "$p=[uint32]0; $h=[T3Tots.Presence]::GetForegroundWindow(); if ($h -ne [IntPtr]::Zero) { [void][T3Tots.Presence]::GetWindowThreadProcessId($h,[ref]$p) }",
-  "$i=New-Object T3Tots.Presence+LastInput; $i.cb=8; if (-not [T3Tots.Presence]::GetLastInputInfo([ref]$i)) { throw 'GetLastInputInfo failed' }",
-  "$app = if ($p -gt 0) { (Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName } else { '' }",
-  "'{\"app\":\"'+(($app -as [string]) -replace '[\\\\\"]','')+'\",\"idleSeconds\":'+([T3Tots.Presence]::IdleMs($i.tick)/1000)+'}'",
+  "Add-Type -Namespace T3Tots -Name Presence -MemberDefinition '[DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); [StructLayout(LayoutKind.Sequential)] public struct LastInput { public uint cb; public uint tick; } [DllImport(\"user32.dll\")] public static extern bool GetLastInputInfo(ref LastInput i); [DllImport(\"kernel32.dll\")] public static extern uint GetTickCount();'",
+  "$p=[uint32]0; [void][T3Tots.Presence]::GetWindowThreadProcessId([T3Tots.Presence]::GetForegroundWindow(),[ref]$p)",
+  "$i=New-Object T3Tots.Presence+LastInput; $i.cb=8; [void][T3Tots.Presence]::GetLastInputInfo([ref]$i)",
+  "'{\"app\":\"'+((Get-Process -Id $p).ProcessName -replace '[\\\\\"]','')+'\",\"idleSeconds\":'+([uint32]([T3Tots.Presence]::GetTickCount()-$i.tick)/1000)+'}'",
 ].join("; ");
 const WIN_T3_APP = /^T3 Code(?: \(|$)/i; // "T3 Code", "T3 Code (Nightly)"
 const PRESENCE_PROBES = {
@@ -339,37 +396,33 @@ function readPresence(platform = process.platform, exec = cp.execFileSync) {
   const probe = PRESENCE_PROBES[platform]; if (!probe) return null;
   try {
     return probe.parse(JSON.parse(exec(probe.file, probe.args, { encoding: "utf8", timeout: probe.timeout, maxBuffer: 4096, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] })));
-  } catch { return null; } // unknown presence must not lose an away notification
+  } catch { return null; }
 }
-function readPresenceAsync(platform = process.platform, exec = cp.execFile) {
+function readPresenceAsync(platform = process.platform) {
   const probe = PRESENCE_PROBES[platform]; if (!probe) return Promise.resolve(null);
   return new Promise((resolve) => {
-    try {
-      exec(probe.file, probe.args, { encoding: "utf8", timeout: probe.timeout, maxBuffer: 4096, windowsHide: true }, (err, stdout) => {
-        if (err) return resolve(null);
-        try { resolve(probe.parse(JSON.parse(stdout))); } catch { resolve(null); }
-      });
-    } catch { resolve(null); }
+    cp.execFile(probe.file, probe.args, { encoding: "utf8", timeout: probe.timeout, maxBuffer: 4096, windowsHide: true }, (err, out) => {
+      if (err) return resolve(null);
+      try { resolve(probe.parse(JSON.parse(out))); } catch { resolve(null); }
+    });
   });
 }
-// A burst of events shares one probe: each one starts a process (about 1 s on Windows).
-// Works with both sync readers (unit tests) and async readers (live listener: coalesces concurrent probes without blocking the event loop).
 const PRESENCE_CACHE_MS = 10000;
 function cachedPresence(read = readPresence, clock = Date.now) {
+  let at = -Infinity, value = null;
+  return () => { const now = clock(); if (now - at >= PRESENCE_CACHE_MS) { value = read(); at = now; } return value; };
+}
+function cachedPresenceAsync(read = readPresenceAsync, clock = Date.now) {
   let at = -Infinity, value = null, inflight = null;
   return () => {
     const now = clock();
     if (now - at < PRESENCE_CACHE_MS) return value;
     if (inflight) return inflight;
-    const res = read();
-    if (res && typeof res.then === "function") {
-      inflight = Promise.resolve(res).then((v) => { value = v; at = clock(); return v; }, () => { value = null; at = clock(); return null; }).finally(() => { inflight = null; });
-      return inflight;
-    }
-    value = res; at = now; return value;
+    inflight = Promise.resolve().then(() => read()).then((v) => { value = v; at = clock(); inflight = null; return v; }, () => { at = clock(); inflight = null; return null; });
+    return inflight;
   };
 }
-const livePresence = cachedPresence(readPresenceAsync);
+const livePresence = cachedPresenceAsync();
 const PRESENT_EVENTS = new Set(["request.opened", "thread.finished", "thread.failed", "thread.cancelled", "thread.failed.batch", "thread.missed.summary"]);
 // Reading T3 output often has no keyboard/mouse input for several minutes; 60s treated that as away.
 const PRESENT_IDLE_SECONDS = 900;
@@ -388,10 +441,24 @@ async function post(e, { presence = livePresence, send = fetch, config = C, stat
       || (config.suppressWhileActive && PRESENT_EVENTS.has(e.event) && presentInT3(await presence(), config.activeIdleSeconds))) return { ok: true, suppressed: true };
 
   try {
-    const r = await fetchWithTimeout(config.url, { method: "POST", headers: { "content-type": "application/json", "user-agent": "t3listen", ...config.headers }, body: JSON.stringify(e) }, send);
-    if (r.ok) { r.body?.cancel().catch(() => {}); return { ok: true, status: r.status }; }
-    let body = ""; try { body = await r.text(); } catch (err) { if (err.name === "TimeoutError" || err.name === "AbortError") throw err; }
-    return { ok: false, status: r.status, body: redact(body), retry: RETRYABLE(r.status, body), pauseMs: rateLimitPause(r.status, body, r.headers ? r.headers.get("retry-after") : null), timedOut: r.status === 504 };
+    const r = await fetchWithTimeout(config.url, { method: "POST", headers: { "content-type": "application/json", "user-agent": "t3listen", ...config.headers }, body: JSON.stringify(e) }, send, 20000);
+    if (r.ok) return { ok: true, status: r.status };
+    let body = "", oversized = false;
+    try {
+      if (!r.body) body = await r.text();
+      else {
+        const chunks = [];
+        let bytes = 0;
+        for await (const chunk of r.body) {
+          const take = Math.min(chunk.length, 65536 - bytes);
+          chunks.push(chunk.subarray(0, take));
+          bytes += take;
+          if (take < chunk.length) { oversized = true; break; }
+        }
+        body = Buffer.concat(chunks, bytes).toString("utf8");
+      }
+    } catch {}
+    return { ok: false, status: r.status, body: oversized ? "(large error body omitted)" : redact(body), retry: RETRYABLE(r.status, body), pauseMs: rateLimitPause(r.status, body, r.headers ? r.headers.get("retry-after") : null), timedOut: r.status === 504 };
   } catch (err) { return { ok: false, status: 0, body: (err.cause && err.cause.code) || err.name, retry: true, timedOut: err.name === "TimeoutError" || err.name === "AbortError" }; }
 }
 // A POST that timed out may have been taken: the receiver can start its run and answer too late, and each retry may start
@@ -408,7 +475,7 @@ function settleDelivery(state, e, suppressed = false) {
     // holdFailure records a candidate before posting. If presence suppresses it,
     // do not let that unseen failure hold back the next failure while away.
     if (suppressed && state.failRepeat?.[threadId]?.runId === e.runId) delete state.failRepeat[threadId];
-    if (f) { delete f.e; delete f.parked; if (suppressed) f.suppressed = true; }
+    if (f) { delete f.e; delete f.parked; delete f.threadId; delete f.routed; if (suppressed) f.suppressed = true; }
     return;
   }
   const s = state.sent[e.requestId]; if (!s) return;
@@ -416,8 +483,9 @@ function settleDelivery(state, e, suppressed = false) {
   if (s.parked) { delete s.parked[e.event]; if (!Object.keys(s.parked).length) delete s.parked; }
   if (e.event === "request.opened") s.delivered = true; else if (e.event === "request.resolved" && s.closing) delete state.sent[e.requestId];
 }
+const saveSettled = (e) => (e.event === "request.opened" ? writeState() : saveState());
 function markDelivered(e, suppressed = false) {
-  settleDelivery(S, e, suppressed); saveState();
+  settleDelivery(S, e, suppressed); saveSettled(e);
 }
 const MAX_RETRY_QUEUE = 100;
 const stateFor = (st, e) => (e.requestId ? st.sent[e.requestId] : e.runId ? st.finished[e.runId] : null);
@@ -492,7 +560,7 @@ function holdFailure(e, needsYou) { // -> true when the failure was held back or
   if (C.repeatFailureMs > 0) {
     const r = repeatCheck(S.failRepeat[e.threadId], e, now, C.repeatFailureMs, needsYou);
     if (r.repeats) Object.assign(e, r.repeats);
-    S.failRepeat[e.threadId] = r.rec; saveState();
+    S.failRepeat[e.threadId] = r.rec; saveSoon();
     if (r.hold) { log(`held back thread.failed "${e.title}" ${ref(e).slice(-12)}: same error as its last sent failure (${r.rec.held} held)`); markDelivered(e); return true; }
   }
   if (!(C.failureWaveMs > 0)) return false;
@@ -504,9 +572,10 @@ function holdFailure(e, needsYou) { // -> true when the failure was held back or
 async function flushWave() {
   const w = wave; wave = null; if (!w || !w.items.length) return;
   const per = new Map(); // each bot gets the failures it is subscribed to: one alone as thread.failed, more as one batch
-  for (const e of w.items) { const ds = targetsFor(e); routed(e); if (!ds.includes(mainBot)) markDelivered(e); for (const d of ds) per.set(d, [...(per.get(d) || []), e]); }
-  let mains = null;
-  for (const [d, items] of per) { const ev = items.length === 1 ? items[0] : batchEvent(items, C.machine); stamp(ev); if (d.main) mains = ev; else d.hand(ev); }
+  for (const e of w.items) { const ds = targetsFor(e); routed(e); if (!ds.includes(mainBot)) settleDelivery(S, e); for (const d of ds) per.set(d, [...(per.get(d) || []), e]); }
+  let mains = null; const others = [];
+  for (const [d, items] of per) { const ev = items.length === 1 ? items[0] : batchEvent(items, C.machine); stamp(ev); if (d.main) mains = ev; else others.push([d, ev]); }
+  handOut(others);
   if (mains) await mainBot.deliver(mains);
 }
 // ---------- run ends that are combined into one message ----------
@@ -540,14 +609,17 @@ const missedEvent = (m, machine) => ({ event: "thread.missed.summary", kind: "th
   firstAt: m.firstAt, lastAt: m.lastAt, firstAtLocal: m.firstAt && localTime(m.firstAt), lastAtLocal: m.lastAt && localTime(m.lastAt), threads: m.titles });
 function stamp(e) { cleanEvent(e); e.text = summary(e); e.sentAt = new Date().toISOString(); e.eventId = crypto.createHash("sha256").update(`${e.event}|${ref(e) || (e.failures || []).map((f) => f.runId).join(",") || (e.event === "thread.missed.summary" ? `${e.count}|${e.firstAt}|${e.lastAt}` : e.sentAt)}`).digest("hex").slice(0, 16); }
 const sentLine = (e, r, extra = "") => `sent ${e.event} "${e.title}" ${ref(e).slice(-12)}${e.event === "request.resolved" ? ` answeredHere=${e.answeredHere}` : ""} -> HTTP ${r.status}${extra}`;
-const transportFailure = (r) => !r.ok && !r.suppressed && (!r.status || r.status >= 500);
-const MAX_BOT_PENDING = 200;
+const transportFailure = (r) => !r.ok && !r.suppressed && !r.replacedHook && (!r.status || r.status >= 500);
+const MAX_BOT_PENDING = 200, KEEP_UNSENT_MS = 864e5;
+const WEBHOOK_REFUSALS = new Set([401, 403, 404, 410]), REFUSALS_BEFORE_ALERT = 3;
+const REFUSED_PAUSES_MS = process.env.T3LISTEN_REFUSED_PAUSE_MS ? [posEnv("T3LISTEN_REFUSED_PAUSE_MS", 60000)] : [60000, 5 * 60000, 15 * 60000];
+const hookFingerprint = (hook) => crypto.createHash("sha256").update(JSON.stringify([hook.url, hook.headers || {}])).digest("hex").slice(0, 16);
 let catchingUp = false; // catch-up counts first and each bot sends one summary at its end
 // One bot = one webhook with its own rate-limit pause, run-end budget, summary count and retry queue, so a bot that is slow,
 // refusing or over its limit never holds up another. The main bot keeps its saved state where v1.4.32 had it (S.pausedUntil,
 // S.missed, and the event kept on S.sent / S.finished); every other bot keeps its own under S.bots[name].
 class Bot {
-  constructor(name, hook) { this.name = name; this.hook = hook; this.recent = []; this.downUntil = 0; this.kick = null; this.flushTimer = null; this.flushing = false; this.rounding = false; this.inFlight = new Set(); this.chain = Promise.resolve(); this.gone = false; }
+  constructor(name, hook) { this.name = name; this.hook = hook; this.recent = []; this.downUntil = 0; this.kick = null; this.flushTimer = null; this.flushing = false; this.rounding = false; this.inFlight = new Set(); this.chain = Promise.resolve(); this.gone = false; this.accepted = 0; this.forbiddenAt = new WeakMap(); this.retrying = null; }
   get main() { return this.name === "main"; }
   get tag() { return this.main ? "" : ` [bot ${this.name}]`; }
   get st() {
@@ -558,39 +630,85 @@ class Bot {
   }
   paused(now = Date.now()) { return now < (this.st.pausedUntil || 0); }
   down(now = Date.now()) { return now < this.downUntil; }
-  post(e) { return post(e, { config: { ...C, url: this.hook.url, headers: this.hook.headers }, ...(this.main ? {} : { unseen: !!S.sent[e.requestId]?.quietFor?.includes(this.name) }) }); }
+  async post(e) {
+    const sentTo = hookFingerprint(this.hook);
+    const r = await post(e, { config: { ...C, url: this.hook.url, headers: this.hook.headers }, ...(this.main ? {} : { unseen: !!S.sent[e.requestId]?.quietFor?.includes(this.name) }) });
+    if (this.main && r.timedOut && e.event === "request.opened" && S.sent[e.requestId]) { S.sent[e.requestId].mayHaveArrived = true; saveSoon(); }
+    if (!r.ok && sentTo !== hookFingerprint(this.hook)) return { ...r, retry: true, pauseMs: 0, replacedHook: true };
+    if (!r.status) return r;
+    if (r.ok) this.accepted++;
+    if (!WEBHOOK_REFUSALS.has(r.status) || r.pauseMs) { this.forbiddenEvent = null; delete this.st.refused; return r; }
+    if (r.status === 403) {
+      if (this.forbiddenAt.get(e) < this.accepted) return r;
+      this.forbiddenAt.set(e, this.accepted);
+    }
+    const maybeOnlyThisEvent = r.status === 403 && !this.st.refused && (!this.forbiddenEvent || this.forbiddenEvent === e.eventId);
+    if (maybeOnlyThisEvent) { this.forbiddenEvent = e.eventId; return r; }
+    const refused = this.st.refused = { since: Date.now(), times: 0, ...this.st.refused, status: r.status, hook: hookFingerprint(this.hook) };
+    refused.times++;
+    if (!this.main && refused.times >= REFUSALS_BEFORE_ALERT && !refused.told) {
+      refused.told = true;
+      reportUnhealthy("webhook-refused", `the webhook of bot "${this.name}" answers HTTP ${r.status}, so its events are not arriving; its URL or key needs fixing`)
+        .then((sent) => { if (!sent) delete refused.told; }).catch((err) => log("error:", err.message));
+    }
+    return { ...r, retry: true, pauseMs: REFUSED_PAUSES_MS[Math.min(refused.times, REFUSED_PAUSES_MS.length) - 1] };
+  }
+  get pauseReason() { return this.st.refused ? `webhook refuses this listener (HTTP ${this.st.refused.status})` : "webhook is rate limited"; }
   pause(ms) {
     const until = Date.now() + ms; if (until <= (this.st.pausedUntil || 0)) return;
-    this.st.pausedUntil = until; saveState(); log(`webhook is rate limited; nothing is sent until ${localTime(new Date(until).toISOString())}${this.tag}`);
+    this.st.pausedUntil = until; saveState(); log(`${this.pauseReason}; nothing is sent until ${localTime(new Date(until).toISOString())}${this.tag}`);
+  }
+  resumeIfHookChanged() {
+    const { refused } = this.st; if (!refused || refused.hook === hookFingerprint(this.hook)) return;
+    delete this.st.refused; this.st.pausedUntil = 0;
+  }
+  giveUp({ e, rounds, timeouts }) {
+    log(`giving up on ${e.event} ${ref(e).slice(-12)} after ${rounds} retries${this.main ? "; it is tried again when the listener restarts" : ""}${this.tag}`);
+    if (!this.main) this.settle(e, e.event === "request.opened" && !timeouts);
   }
   // "Down" follows an attempt that got no answer or a 5xx. While it lasts, new events go straight to the retry queue, so each
   // one doesn't wait out its own timeout in front of the events behind it. A retry round that gets through clears it.
   markDown() {
     const was = this.down(); this.downUntil = Date.now() + 60000;
-    if (!this.kick) this.kick = setTimeout(() => { this.kick = null; this.retryRound().catch((err) => log("error:", err.message)); }, was ? 20000 : 5000).unref(); // a short blip is retried soon, not a minute later
+    if (!this.kick) this.kick = setTimeout(() => { this.kick = null; this.retryRound().catch((err) => log("error:", err.message)); }, was ? DOWN_RETRY_MS : DOWN_FIRST_MS).unref();
   }
   settle(e, suppressed = false) {
     if (this.main) return markDelivered(e, suppressed);
-    const s = S.sent[e.requestId];
-    if (suppressed && e.event === "request.opened" && s) s.quietFor = [...new Set([...(s.quietFor || []), this.name])]; // its close stays quiet too, for this bot only
-    delete this.st.pending[e.eventId]; saveState();
+    if (suppressed && e.event === "request.opened") { // its close stays quiet too, for this bot only
+      const s = S.sent[e.requestId]; if (s) s.quietFor = [...new Set([...(s.quietFor || []), this.name])];
+      this.dropResolved(e.requestId);
+    }
+    delete this.st.pending[e.eventId]; saveSettled(e);
+  }
+  neverGotQuestion({ requestId }) {
+    const waiting = (x) => x.e.event === "request.opened" && x.e.requestId === requestId;
+    if (this.main) {
+      const s = S.sent[requestId]; if (!s || s.delivered !== false) return false;
+      queue = queue.filter((x) => !waiting(x)); return !s.mayHaveArrived;
+    }
+    const item = Object.values(this.st.pending).find(waiting); if (!item) return false;
+    delete this.st.pending[item.e.eventId]; return !item.timeouts;
   }
   // How an event reaches a bot other than the main one: saved in the bot's own list first, so a crash or restart can't lose
   // it, then sent in the bot's own order. The live stream doesn't wait, so a slow bot delays nobody else.
-  hand(e, save = true) {
+  stage(e) {
+    if (perishable(e) && Object.keys(this.st.pending).length >= MAX_BOT_PENDING) { this.count(e, "too many kept for this bot"); return null; }
+    if (e.event === "request.resolved" && S.sent[e.requestId]?.quietFor?.includes(this.name)) return null;
     const copy = structuredClone(e);
-    if (perishable(copy) && Object.keys(this.st.pending).length >= MAX_BOT_PENDING) return this.combine(copy, "too many kept for this bot");
-    this.st.pending[copy.eventId] = { e: copy, rounds: 0, since: Date.now() }; if (save) saveState();
-    this.inFlight.add(copy.eventId);
-    this.chain = this.chain.then(() => this.deliver(copy)).catch((err) => log("error:", err.message)).finally(() => this.inFlight.delete(copy.eventId));
+    this.st.pending[copy.eventId] = { e: copy, rounds: 0, since: Date.now() };
+    return () => {
+      this.inFlight.add(copy.eventId);
+      this.deliver(copy).catch((err) => log("error:", err.message)).finally(() => this.inFlight.delete(copy.eventId));
+    };
   }
   keep(item) { // undelivered: kept for the retry rounds and across a restart
     if (this.main) return retryLater(item);
     this.st.pending[item.e.eventId] = item; saveState();
   }
-  combine(e, why) { // count a finish or cancel instead of sending it; the summary follows within a few seconds
-    noteMissed(this.st.missed, e); this.settle(e); log(`combined into the next thread.missed.summary (${why}): ${e.event} ${ref(e).slice(-12)}${this.tag}`);
-    if (!this.flushTimer) this.flushTimer = setTimeout(() => { this.flushTimer = null; this.flushMissed().catch((err) => log("error:", err.message)); }, 5000).unref();
+  combine(e, why) { this.count(e, why); this.settle(e); }
+  count(e, why) {
+    noteMissed(this.st.missed, e); log(`combined into the next thread.missed.summary (${why}): ${e.event} ${ref(e).slice(-12)}${this.tag}`);
+    if (!this.flushTimer) this.flushTimer = setTimeout(() => { this.flushTimer = null; this.flushMissed().catch((err) => log("error:", err.message)); }, FLUSH_MS).unref();
   }
   async flushMissed() { // the count is cleared only once the webhook took the summary; until then each round tries again
     if (DRY || this.flushing || catchingUp || !this.st.missed.count || this.paused() || this.down() || Date.now() < (this.summaryNotBefore || 0)) return;
@@ -607,69 +725,105 @@ class Bot {
     delete st.sending; saveState();
     if (r.suppressed) log(`suppressed thread.missed.summary (${e.count} run ends, active in T3)${this.tag}`);
     else { delivered++; log(`sent thread.missed.summary (${e.count} run ends) -> HTTP ${r.status}${this.tag}`); }
+    if (this.st.missed.count && !this.flushTimer) {
+      this.flushTimer = setTimeout(() => { this.flushTimer = null; this.flushMissed().catch((err) => log("error:", err.message)); }, FLUSH_MS).unref();
+    }
   }
-  async deliver(e) { // one stamped event -> true when nothing is left to keep for this bot
-    let timeouts = 0;
+  deliver(e) {
+    const result = this.chain.then(() => this.deliverNext(e));
+    this.chain = result.catch(() => {});
+    return result;
+  }
+  async deliverNext(e) { // one stamped event -> true when nothing is left to keep for this bot
+    let timeouts = 0, attempted = false;
     if (this.gone) return true; // removed from listen.json while this waited its turn
     if (this.main && waitingForRetry(queue, e.eventId)) return false; // a reconnect found it undelivered again: the copy already kept is the one that is sent
-    if (perishable(e) && this.paused()) { this.combine(e, "webhook is rate limited"); return true; }
+    if (e.event === "request.resolved") {
+      if (this.retrying?.requestId === e.requestId) await this.retrying.answer.catch(() => {});
+      if (!this.main && !this.st.pending[e.eventId]) return true;
+      if (this.neverGotQuestion(e)) { log(`request.opened ${ref(e).slice(-12)} closed before it could be sent; not sent${this.tag}`); this.settle(e); return true; }
+    }
+    if (perishable(e) && this.paused()) { this.combine(e, this.pauseReason); return true; }
     if (perishable(e) && !runEndBudget(this.recent, Date.now(), C.runEndsPerMinute)) { this.combine(e, `more than ${C.runEndsPerMinute} run ends in a minute`); return true; }
     if (!this.paused() && !this.down()) {
       let r; if (this.main) sendingNow.add(e.eventId); try { r = await this.post(e); } finally { sendingNow.delete(e.eventId); }
       if (r.suppressed) { log(`suppressed ${e.event} ${ref(e).slice(-12)} (active in T3 or unseen question)${this.tag}`); this.settle(e, true); return true; }
-      if (r.ok) { log(sentLine(e, r, this.tag)); delivered++; this.settle(e); return true; }
+      if (r.ok) { logRoutine(sentLine(e, r, this.tag)); delivered++; this.settle(e); return true; }
       if (r.status) log(`webhook answered HTTP ${r.status} for ${e.event} ${ref(e).slice(-12)}${r.status === 401 || r.status === 403 ? " (check the key in listen.json)" : ""}${r.body ? `: ${r.body}` : ""}${this.tag}`);
       else log(`webhook not reachable (${r.body})${this.tag}`);
       if (r.pauseMs) this.pause(r.pauseMs);
       if (transportFailure(r)) this.markDown();
-      timeouts = r.timedOut ? 1 : 0;
+      timeouts = r.timedOut ? 1 : 0; attempted = true;
     }
     // kept and retried each minute: retryable failures (network, 408, 429, 5xx) for up to 24h, other 4xx 10 times
-    if (perishable(e) && this.paused()) { this.combine(e, "webhook is rate limited"); return true; }
-    this.keep({ e, rounds: 0, since: Date.now(), timeouts }); return false;
+    if (perishable(e) && this.paused()) { this.combine(e, this.pauseReason); if (attempted) writeState(); return true; }
+    this.keep({ e, rounds: 0, since: Date.now(), timeouts }); if (attempted) writeState(); return false;
   }
   async retryRound() {
     if (this.rounding) return; this.rounding = true;
     try {
+      if (!this.main) this.dropUnseenQuestions();
+      if (this.st.refused) await this.flushMissed();
       const taken = this.main ? queue : Object.values(this.st.pending); if (this.main) queue = [];
-      const q = taken.sort((a, b) => perishable(a.e) - perishable(b.e)); // questions and failures go first
+      const q = taken.sort((a, b) => perishable(a.e) - perishable(b.e) || a.rounds - b.rounds); // questions and failures go first, the least tried before the rest
       const stay = (item) => { if (this.main) retryLater(item); }; // another bot's item is still in its saved list
       let unreachable = false, at = 0, posted = -1;
       if (this.main) for (const item of q) if (item.e.eventId) roundHeld.add(item.e.eventId);
       try { for (; at < q.length; at++) {
         const item = q[at], { e } = item; roundHeld.delete(e.eventId);
-        if (!this.main && this.inFlight.has(e.eventId)) continue; // being sent right now in the bot's own order
+        if (!this.main && (this.inFlight.has(e.eventId) || !this.st.pending[e.eventId])) continue; // being sent right now in the bot's own order, or dropped since this round began
         if (this.gone) break;
         const asked = e.event === "request.opened" && S.sent[e.requestId];
         if (e.event === "request.opened" && (!asked || asked.closing)) { // answered or gone before it could be sent: don't open a card for it now
-          if (asked) { if (this.main) asked.suppressed = true; else asked.quietFor = [...new Set([...(asked.quietFor || []), this.name])]; }
-          if (!this.main) for (const [id, x] of Object.entries(this.st.pending)) if (x.e.event === "request.resolved" && x.e.requestId === e.requestId && !this.inFlight.has(id)) delete this.st.pending[id]; // its close would be news about a question this bot never showed
-          log(`request.opened ${ref(e).slice(-12)} closed before it could be sent; not sent${this.tag}`); if (!this.main) this.settle(e); else saveState(); continue;
+          if (!this.main) this.dropUnseenQuestions();
+          else { if (asked) asked.suppressed = true; log(`request.opened ${ref(e).slice(-12)} closed before it could be sent; not sent`); saveState(); }
+          continue;
         }
         if (perishable(e)) {
-          const why = staleRunEnd(e, item.since) ? "not delivered for an hour" : this.paused() ? "webhook is rate limited" : !unreachable && !runEndBudget(this.recent, Date.now(), C.runEndsPerMinute) ? `more than ${C.runEndsPerMinute} run ends in a minute` : null;
+          const why = staleRunEnd(e, item.since) ? "not delivered for an hour" : this.paused() ? this.pauseReason : !unreachable && !runEndBudget(this.recent, Date.now(), C.runEndsPerMinute) ? `more than ${C.runEndsPerMinute} run ends in a minute` : null;
           if (why) { this.combine(e, why); continue; }
         }
+        if (this.st.refused && Date.now() - item.since >= KEEP_UNSENT_MS) { this.giveUp(item); continue; }
         if (this.paused() || unreachable || (item.notBefore && Date.now() < item.notBefore)) { stay(item); continue; } // one attempt found it unreachable: the rest wait for the next round
         item.rounds++; if (!e.eventId) stamp(e); e.sentAt = new Date().toISOString();
-        let r; if (this.main) posting = e.eventId; try { r = await this.post(e); } finally { if (this.main) posting = null; }
+        let r; if (this.main) posting = e.eventId; try { this.retrying = { requestId: e.requestId, answer: this.post(e) }; r = await this.retrying.answer; } finally { this.retrying = null; if (this.main) posting = null; }
         if (r.suppressed) { log(`suppressed ${e.event} ${ref(e).slice(-12)} (active in T3 or unseen question)${this.tag}`); this.settle(e, true); continue; }
-        if (r.ok) { posted = at; this.downUntil = 0; log(sentLine(e, r, ` (retry ${item.rounds})${this.tag}`)); delivered++; this.settle(e); continue; }
+        if (r.ok) { posted = at; this.downUntil = 0; logRoutine(sentLine(e, r, ` (retry ${item.rounds})${this.tag}`)); delivered++; this.settle(e); continue; }
         if (r.pauseMs) this.pause(r.pauseMs);
         if (transportFailure(r)) { unreachable = true; this.markDown(); }
         if (r.timedOut) {
           const next = afterTimeouts(e, (item.timeouts = (item.timeouts || 0) + 1));
           if (next === "combine") { this.combine(e, `the webhook didn't answer in time ${MAX_TIMEOUTS} times`); continue; }
-          if (next === "slow" && Date.now() - item.since < 864e5) { item.notBefore = Date.now() + SLOW_RETRY_MS; log(`${e.event} ${ref(e).slice(-12)}: the webhook didn't answer in time ${item.timeouts} times; it is kept and tried again in an hour${this.tag}`); this.keep(item); continue; }
+          if (next === "slow" && Date.now() - item.since < KEEP_UNSENT_MS) { item.notBefore = Date.now() + SLOW_RETRY_MS; log(`${e.event} ${ref(e).slice(-12)}: the webhook didn't answer in time ${item.timeouts} times; it is kept and tried again in an hour${this.tag}`); this.keep(item); continue; }
         }
         log(`retry ${item.rounds}: ${r.status ? `webhook answered HTTP ${r.status}` : `webhook not reachable (${r.body})`} for ${e.event} ${ref(e).slice(-12)}${r.status && r.body ? `: ${r.body}` : ""}${this.tag}`);
-        if (r.retry ? Date.now() - item.since < 864e5 : item.rounds < 10) this.keep(item);
-        else { log(`giving up on ${e.event} ${ref(e).slice(-12)} after ${item.rounds} retries${this.main ? "; it is tried again when the listener restarts" : ""}${this.tag}`); if (!this.main) this.settle(e); }
+        if (r.retry ? Date.now() - item.since < KEEP_UNSENT_MS : item.rounds < 10) this.keep(item);
+        else this.giveUp(item);
       } } catch (err) { if (this.main) for (const item of q.slice(posted === at ? at + 1 : at)) queue.push(item); throw err; } // e.g. the state file couldn't be saved: keep what wasn't sent
       finally { if (this.main) roundHeld.clear(); }
       if (this.main && refillFromState(queue, S, Date.now())) saveState();
       if (!unreachable) await this.flushMissed();
     } finally { this.rounding = false; }
+  }
+  dropUnseenQuestions() {
+    const { pending } = this.st, closed = (id) => !S.sent[id] || S.sent[id].closing;
+    for (const [id, { e, timeouts }] of Object.entries(pending)) {
+      if (e.event !== "request.opened" || this.inFlight.has(id) || !closed(e.requestId)) continue;
+      this.settle(e, !timeouts);
+      log(`request.opened ${ref(e).slice(-12)} closed before it could be sent; not sent${this.tag}`);
+    }
+  }
+  dropResolved(requestId) {
+    if (this.main) {
+      for (let i = queue.length - 1; i >= 0; i--) {
+        if (queue[i].e && queue[i].e.event === "request.resolved" && queue[i].e.requestId === requestId) queue.splice(i, 1);
+      }
+      return;
+    }
+    const pending = this.st.pending || {};
+    for (const [eid, item] of Object.entries(pending)) {
+      if (item.e && item.e.event === "request.resolved" && item.e.requestId === requestId) delete pending[eid];
+    }
   }
 }
 let mainBot = new Bot("main", {});
@@ -679,26 +833,46 @@ function syncBots() { // match the running bots to listen.json: the main bot alw
   for (const [name, hook] of Object.entries(C.routing.bots)) { if (bots.has(name)) bots.get(name).hook = hook; else bots.set(name, new Bot(name, hook)); }
   for (const name of [...bots.keys()]) if (name !== "main" && !C.routing.bots[name]) { const b = bots.get(name); b.gone = true; clearTimeout(b.kick); clearTimeout(b.flushTimer); bots.delete(name); }
   for (const name of Object.keys(S.bots || {})) if (!C.routing.bots[name]) { const n = Object.keys(S.bots[name].pending || {}).length; delete S.bots[name]; log(`bot "${name}" is no longer in listen.json${n ? `; ${n} event(s) kept for it are dropped` : ""}`); }
+  for (const b of bots.values()) b.resumeIfHookChanged();
 }
 // A question's close goes to the bots its opening went to, whatever the subscriptions say by then. An event the main bot kept
 // from before a restart goes to the main bot alone: the other bots resend from their own lists.
 const mainOnly = new WeakSet();
+const loadStartedCached = makeJsonCache();
+function loadStarted(file = STARTED) { return loadStartedCached(file); }
+function startedByTots(threadId, started = loadStarted()) {
+  for (let id = threadId, i = 0; id && i < 10; i++) {
+    if (Object.hasOwn(started, id)) return true;
+    const info = meta.threads.get(id);
+    if (!info || !info.parent) break;
+    const isSubagent = info.rel === "subagent" || (info.rel == null && String(id).startsWith(DELEGATED));
+    if (!isSubagent) break;
+    id = info.parent;
+  }
+  return false;
+}
 function targetsFor(e) {
   if (mainOnly.has(e)) return [mainBot];
   const to = e.event === "request.resolved" && S.sent[e.requestId] && S.sent[e.requestId].to;
-  const names = to || routeNames(C.routing, e.projectId || null, eventGroup(e));
+  const tots = !to && routingUsesThreads(C.routing) ? startedByTots(e.threadId) : false;
+  const names = to || routeNames(C.routing, e.projectId || null, eventGroup(e), tots);
   return names.map((n) => bots.get(n)).filter(Boolean);
 }
 const routed = (e) => { const f = e.runId && !e.requestId && S.finished[e.runId]; if (f) f.routed = true; }; // the other bots have it in their own lists from here on
 async function sendTo(e, ds) { // -> true when the main bot has nothing left to keep (it took it, combined it, or isn't subscribed)
   stamp(e);
   if (DRY) { log("DRY-RUN payload " + JSON.stringify(e)); delivered++; return true; }
-  routed(e);
-  for (const d of ds) if (!d.main) d.hand(e, false);
-  if (ds.some((d) => !d.main)) saveState(); // every bot's copy is saved together, so a crash can't leave one bot without it
-  if (ds.includes(mainBot)) return mainBot.deliver(e);
-  markDelivered(e); if (!ds.length) log(`no bot is subscribed: ${e.event} ${ref(e).slice(-12)} is not sent`);
+  const toMain = ds.includes(mainBot);
+  routed(e); if (!toMain) settleDelivery(S, e);
+  handOut(ds.filter((d) => !d.main).map((d) => [d, e]));
+  if (toMain) return mainBot.deliver(e);
+  if (!ds.length) log(`no bot is subscribed: ${e.event} ${ref(e).slice(-12)} is not sent`);
   return true;
+}
+function handOut(copies) {
+  const sends = copies.map(([bot, e]) => bot.stage(e));
+  saveSoon();
+  for (const send of sends) if (send) send();
 }
 async function deliver(e, opts = {}) { // opts.now: send without the failure-wave / repeat checks (they already ran); opts.needsYou: never hold it as a repeat
   if (e.event === "thread.failed" && !opts.now && holdFailure(e, opts.needsYou)) return true;
@@ -708,10 +882,6 @@ async function deliver(e, opts = {}) { // opts.now: send without the failure-wav
   const s = e.requestId && S.sent[e.requestId];
   if (s && e.event === "request.opened") { if (s.to) ds = ds.filter((d) => d.main && s.to.includes("main")); else s.to = ds.map((d) => d.name); }
   if (s && e.event === "request.resolved") { if (s.closeRouted) ds = ds.filter((d) => d.main); else s.closeRouted = true; }
-  if (s && e.event === "request.resolved" && !s.delivered) { // the main bot never got the question: drop its waiting copy and keep the close quiet
-    const i = queue.findIndex((x) => x.e.event === "request.opened" && x.e.requestId === e.requestId);
-    if (i >= 0) { queue.splice(i, 1); s.suppressed = true; log(`request.opened ${ref(e).slice(-12)} closed before it could be sent; not sent`); }
-  }
   return sendTo(e, ds);
 }
 function reloadBots() { // listen.json changed while running (t3listen bot / subscribe / unsubscribe): pick up the new bots and rules
@@ -723,56 +893,79 @@ function reloadBots() { // listen.json changed while running (t3listen bot / sub
   syncBots(); saveState(); log(`listen.json changed: ${bots.size - 1} extra bot(s); webhooks and subscriptions reloaded (other settings apply after a restart)`);
 }
 let pruned = Date.now();
-setInterval(() => { if (DRY || !C) return; if (Date.now() - pruned > 3600e3) { pruned = Date.now(); pruneFinished(); saveState(); } for (const b of bots.values()) b.retryRound().catch((err) => log("error:", err.message)); }, 60000).unref();
+setInterval(() => {
+  if (DRY || !C) return;
+  if (Date.now() - pruned > 3600e3) { pruned = Date.now(); pruneFinished(); saveState(); }
+  for (const b of bots.values()) {
+    const idle = b.main ? (!queue.length && !S.missed.count) : (!Object.keys(b.st.pending || {}).length && !b.st.missed.count);
+    if (!idle) b.retryRound().catch((err) => log("error:", err.message));
+  }
+}, RETRY_MS).unref();
 
 // ---------- state: which requests the phone has been told about ----------
-let S = { sent: {}, finished: {}, failRepeat: {}, missed: newMissed(), pausedUntil: 0, bots: {} };
+let S = { sent: {}, finished: {}, failRepeat: {}, unread: {}, missed: newMissed(), pausedUntil: 0, bots: {} };
+let lastSavedState = null, lastSavedAlive = 0;
+function readAlive(st) {
+  let fileMs = 0;
+  try { const v = +fs.readFileSync(ALIVE, "utf8").trim(); if (Number.isFinite(v) && v > 0) fileMs = v; } catch {}
+  const stMs = Number.isFinite(st && st.lastAlive) && st.lastAlive > 0 ? st.lastAlive : 0;
+  return Math.max(stMs, fileMs);
+}
+let changeHeardAt = 0;
+function answerCheckIns() {
+  let asked; try { asked = fs.readdirSync(DIR).filter(isCheckIn); } catch { return; }
+  if (!asked.length) return;
+  saveAlive(tickLastAlive(listening, S.lastAlive, heardAt)); appendLog();
+  for (const name of asked) try { fs.unlinkSync(path.join(DIR, name)); } catch {}
+}
+function saveAlive(ms) {
+  if (DRY || !Number.isFinite(ms) || ms <= lastSavedAlive) return;
+  try { fs.writeFileSync(ALIVE, String(ms), { mode: 0o600 }); lastSavedAlive = ms; } catch {}
+}
+const RENAME_BUSY = ["EBUSY", "EPERM", "EACCES"]; // Windows won't replace a file another process has open (status, a backup, antivirus)
+let stateTimer = null, stateDueAt = 0, stateWrittenAt = 0;
+function saveSoon(wait = SAVE_GAP_MS) {
+  const due = Date.now() + wait;
+  if (DRY || (stateTimer && stateDueAt <= due)) return;
+  clearTimeout(stateTimer); stateDueAt = due;
+  stateTimer = setTimeout(() => { stateTimer = null; try { writeState(); } catch (err) { log("error: couldn't save listen-state.json:", err.message); saveSoon(RETRY_MS); } }, wait).unref();
+}
 function saveState() {
-  if (DRY) return; writePrivate(STATE, JSON.stringify(S));
+  const wait = stateWrittenAt + SAVE_GAP_MS - Date.now();
+  if (wait > 0) saveSoon(Math.min(wait, SAVE_GAP_MS)); else writeState();
+}
+function writeState() {
+  if (DRY) return;
+  const payload = JSON.stringify({ ...S, lastAlive: undefined });
+  if (payload === lastSavedState) return;
+  S.lastAlive = tickLastAlive(listening, S.lastAlive, heardAt);
+  const t = statePart(); fs.writeFileSync(t, JSON.stringify(S), { mode: 0o600 });
+  for (let i = 0; ; i++) {
+    try { fs.renameSync(t, STATE); clearTimeout(stateTimer); stateTimer = null; lastSavedState = payload; stateWrittenAt = Date.now(); if (S.lastAlive > lastSavedAlive) lastSavedAlive = S.lastAlive; return; }
+    catch (e) { if (i >= 40 || !RENAME_BUSY.includes(e.code)) throw e; pause(25); }
+  }
 }
 const known = new Map(); // threadId -> pendingRuntimeRequest.id last seen (null = none)
 const meta = { projects: new Map(), threads: new Map() };
 const wanted = (r) => r.status === "pending" && !SKIP_KINDS.has(r.kind) && (r.kind === "user_input" || C.approvals) && (r.responseCapability || {}).type !== "not_resumable";
-const reqTime = (r) => { const t = Date.parse(r && (r.resolvedAt || r.createdAt)); return Number.isFinite(t) ? t : -Infinity; };
-function dedupRequests(list) { // keep the newest record per request id so a stale duplicate never masks a newer state
-  const byId = new Map();
-  for (let i = 0; i < (list || []).length; i++) {
-    const r = list[i]; if (!r || !r.id) continue;
-    const prev = byId.get(r.id);
-    if (!prev || reqTime(r) >= reqTime(prev.r)) byId.set(r.id, { r, i });
-  }
-  return [...byId.values()].sort((a, b) => a.i - b.i).map((x) => x.r);
-}
-function openRequests(list, isWanted = wanted) { // deterministic oldest-to-newest order when several requests are open
-  return dedupRequests(list).filter(isWanted).map((r, i) => ({ r, i, at: Date.parse(r.createdAt) }))
-    .sort((a, b) => (Number.isFinite(a.at) && Number.isFinite(b.at) ? a.at - b.at : Number.isFinite(a.at) ? -1 : Number.isFinite(b.at) ? 1 : 0) || a.i - b.i)
-    .map((x) => x.r);
-}
-function pendingRequestId(t) { // T3 shell exposes pendingRuntimeRequest (or a list on newer builds): pick the newest pending id
-  if (t && Array.isArray(t.pendingRuntimeRequests) && t.pendingRuntimeRequests.length) {
-    const sorted = openRequests(t.pendingRuntimeRequests, (r) => r && r.id && (!r.status || r.status === "pending"));
-    if (sorted.length) return sorted.at(-1).id;
-  }
-  return t && t.pendingRuntimeRequest ? t.pendingRuntimeRequest.id : null;
-}
-
-// A request.resolved that could not be delivered stays in listen-state.json as `closing` and is resent at every restart or
-// reconnect. Without an age limit, a webhook that was down or rejecting for days gets the whole backlog in one burst the next
-// time T3 restarts. closedAt is stamped when the first delivery fails; entries from before that field fall back to `at`
-// (when the question opened). skipStaleMinutes (0 = off) is the same limit request.opened already uses.
 const staleClosing = (s, now = Date.now(), staleMin = 1440) => !!(s && s.closing && staleMin > 0 && Number.isFinite(s.closedAt || s.at) && now - (s.closedAt || s.at) > staleMin * 60000);
+
 // Requests T3 named that its thread data hasn't shown after several looks: request id -> { looks, timer }. A thread waiting on a
 // question sends no further update, so each is looked at again every LAG_LOOK_MS, for about ten minutes.
 const lagging = new Map(), LAG_LOOKS = 40;
-const LAG_LOOK_MS = 15000;
 const lagDone = (id) => { const lag = lagging.get(id); if (lag) clearTimeout(lag.timer); lagging.delete(id); };
+function holdsRequests(p, threadId, expected) {
+  const requests = p.runtimeRequests || [], ids = new Set(requests.map((r) => r.id));
+  const tracked = Object.keys(S.sent).filter((id) => S.sent[id].threadId === threadId && id !== expected);
+  return tracked.every((id) => ids.has(id)) && requests.filter((r) => wanted(r) && (!S.sent[r.id] || S.sent[r.id].delivered === false)).every((r) => holdsRequestCard(p, r) && requestInfo(p, r).context);
+}
 async function reconcile(ep, threadId, opts = {}) {
-  const t = meta.threads.get(threadId) || {}; let p = null, stale = false;
+  const t = meta.threads.get(threadId) || {}; let p = opts.snap, stale = false;
   // opts.expect: the request the live update named. The thread read can trail it by a moment, or fail once; without another
   // look the question would never be sent, because no further live update comes for it.
-  for (let i = 0; !opts.gone; i++) {
-    let failed = null; try { p = await threadSnap(ep, threadId); } catch (err) { failed = err; }
-    if (!failed && (!opts.expect || !p || (p.runtimeRequests || []).some((r) => r.id === opts.expect))) { lagDone(opts.expect); break; }
+  for (let i = 0; !opts.gone && !opts.snap; i++) {
+    let failed = null; try { p = await threadSnap(ep, threadId, i < 3 ? (recent) => holdsRequests(recent, threadId, opts.expect) : wholeThread); } catch (err) { failed = err; }
+    if (!failed && (!opts.expect || (p && (p.runtimeRequests || []).some((r) => r.id === opts.expect)))) { lagDone(opts.expect); break; }
     if (i >= 3 || lagging.has(opts.expect)) { stale = true; // looked enough for now: one read per later update, so other threads aren't held up
       if (failed) log(`couldn't read thread ${threadId.slice(0, 40)}: ${failed.message}`); else if (!lagging.has(opts.expect)) log(`request ${String(opts.expect).slice(-12)} is pending but T3's thread data doesn't show it yet; it is looked at again shortly`);
       if (opts.expect) {
@@ -780,12 +973,12 @@ async function reconcile(ep, threadId, opts = {}) {
         if (!lag.timer && lag.looks++ >= LAG_LOOKS) lagging.delete(opts.expect); // looked for ten minutes: from here only a new update looks again
         else if (!lag.timer) lag.timer = setTimeout(() => { lag.timer = null; reconcile(ep, threadId, { expect: opts.expect, relook: true }).catch((err) => log("error:", err.message)); }, LAG_LOOK_MS).unref();
       }
-      known.delete(threadId); if (failed) return; break; }
-    await sleep(1500);
+      known.delete(threadId); if (failed || !p) return; break; }
+    await sleep(LAG_STEP_MS);
   }
-  const base = { machine: C.machine, threadId, title: t.title || threadId, project: meta.projects.get(t.projectId) || null, projectId: t.projectId || null };
-  const all = dedupRequests(p ? p.runtimeRequests || [] : []);
-  const open = openRequests(all, wanted);
+  const base = { machine: C.machine, threadId, title: t.title || threadId, project: meta.projects.get(t.projectId) || null, projectId: t.projectId || null, ...ownerFields(threadId) };
+  const all = p ? p.runtimeRequests || [] : [];
+  const open = all.filter(wanted);
   for (const r of open) {
     if (S.sent[r.id] && (S.sent[r.id].delivered !== false || !opts.startup)) continue;
     const ageMin = (Date.now() - Date.parse(r.createdAt)) / 60000;
@@ -793,16 +986,20 @@ async function reconcile(ep, threadId, opts = {}) {
     const e = { event: "request.opened", ...base, ...requestInfo(p, r) };
     if (e.questions && !e.questions.length) e.note = "question details not readable; answer it in T3";
     const was = S.sent[r.id]; // a retry after a reconnect or restart keeps which bots already have the question
-    S.sent[r.id] = { threadId, at: (was && was.at) || Date.now(), delivered: false, ...(was && was.to ? { to: was.to } : {}) }; saveState(); await deliver(e);
+    S.sent[r.id] = { threadId, at: (was && was.at) || Date.now(), delivered: false, ...(was && was.to ? { to: was.to } : {}), ...(was && was.mayHaveArrived ? { mayHaveArrived: true } : {}), ...(was && was.quietFor ? { quietFor: was.quietFor } : {}) }; saveSoon(); await deliver(e);
   }
   if (opts.relook && stale) return; // still trailing: this look can't tell which questions closed
   for (const [id, s] of Object.entries(S.sent)) {
     if (s.threadId !== threadId || open.some((r) => r.id === id)) continue;
     const r = all.find((x) => x.id === id);
     if (s.closing && !opts.startup) continue; // already queued for retry
-    if (opts.startup && staleClosing(s, Date.now(), C.skipStaleMinutes)) { delete S.sent[id]; saveState(); log(`request.resolved ${String(id).slice(-12)} was undelivered for more than ${C.skipStaleMinutes} minutes; dropped, not resent`); continue; }
+    if (opts.startup && staleClosing(s, Date.now(), C.skipStaleMinutes)) {
+      for (const b of bots.values()) b.dropResolved(id);
+      delete S.sent[id]; saveState(); log(`request.resolved ${String(id).slice(-12)} was undelivered for more than ${C.skipStaleMinutes} minutes; dropped, not resent`); continue;
+    }
+    const closedIso = Number.isFinite(s.closedAt) ? new Date(s.closedAt).toISOString() : new Date().toISOString();
     if (!s.skipped && !filterSkip(C.filters, "request.resolved") && !(await deliver({ event: "request.resolved", ...base, requestId: id, kind: r ? r.kind : "user_input", status: opts.gone || (r ? r.status : "gone"), answeredHere: answeredHere(id),
-      ...(r && r.answers ? { answers: r.answers } : {}), ...(r && r.decision ? { decision: r.decision } : {}), resolvedAt: (r && r.resolvedAt) || (s.closedAt ? new Date(s.closedAt).toISOString() : new Date().toISOString()) }))) { s.closing = true; s.closedAt = s.closedAt || Date.now(); saveState(); continue; } // kept so a restart resends it
+      ...(r && r.answers ? { answers: r.answers } : {}), ...(r && r.decision ? { decision: r.decision } : {}), resolvedAt: (r && r.resolvedAt) || closedIso }))) { s.closing = true; s.closedAt = Number.isFinite(s.closedAt) ? s.closedAt : Date.now(); saveState(); continue; }
     delete S.sent[id]; saveState();
   }
 }
@@ -811,86 +1008,110 @@ async function reconcile(ep, threadId, opts = {}) {
 // One event per run (keyed by run id in listen-state.json "finished", kept 14 days), so restarts never repeat one.
 // "finished"/"cancelled" only when the thread is left idle (a queued message starting next is not an end); "failed" always.
 // Sub-task threads (id "thread:delegated-task:...") are reported only when they fail.
-const DELEGATED = "thread:delegated-task:", ACTIVE = new Set(["running", "starting"]);
+const DELEGATED = "thread:delegated-task:";
+const isSubTask = (t) => !!(t && (String(t.id).startsWith(DELEGATED) || (meta.threads.get(t.id) || {}).rel === "subagent"));
 const END = { completed: "thread.finished", failed: "thread.failed", error: "thread.failed", cancelled: "thread.cancelled", interrupted: "thread.cancelled" };
 const END_WORD = { "thread.finished": "finished", "thread.failed": "failed", "thread.cancelled": "was cancelled" };
-const runSeen = new Map(); // threadId -> { status, activeRunId } last seen
+const runSeen = new Map(); // threadId -> { status, live, activeRunId } last seen
 // localTime: "Oct 21, 7:16 PM IST"; the default locale often names the zone only as GMT+5:30, so try a few English ones (same as t3ctl)
-const tzName = (d) => { let fb = "";
-  for (const l of [undefined, "en-IN", "en-GB", "en-AU", "en-US"]) { try { const n = (new Intl.DateTimeFormat(l, { timeZoneName: "short" }).formatToParts(d).find((x) => x.type === "timeZoneName") || {}).value || "";
+let TZ_FMTS = null, LOCAL_FMT = null;
+const tzName = (d) => {
+  if (!TZ_FMTS) TZ_FMTS = [undefined, "en-IN", "en-GB", "en-AU", "en-US"].map((l) => { try { return new Intl.DateTimeFormat(l, { timeZoneName: "short" }); } catch { return null; } }).filter(Boolean);
+  let fb = "";
+  for (const fmt of TZ_FMTS) { try { const n = (fmt.formatToParts(d).find((x) => x.type === "timeZoneName") || {}).value || "";
     if (n && !/^(GMT|UTC)([+-]|$)/.test(n)) return n; fb = fb || n; } catch {} }
   return fb; };
 const localTime = (iso) => { const d = new Date(iso); if (!iso || !Number.isFinite(d.getTime())) return iso;
-  return `${d.toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })} ${tzName(d)}`.trim(); };
-const noteRun = (t) => { const prev = runSeen.get(t.id); runSeen.set(t.id, { status: t.status, activeRunId: t.activeRunId || null }); return prev; };
-const isActive = (t) => !!(t && (t.activeRunId || ACTIVE.has(t.status)));
+  if (!LOCAL_FMT) LOCAL_FMT = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+  return `${LOCAL_FMT.format(d)} ${tzName(d)}`.trim(); };
+const noteRun = (t) => {
+  const prev = runSeen.get(t.id);
+  const live = !!(t.activeRunId || LIVE_RUN.has(t.status) || t.activityRunStatus);
+  runSeen.set(t.id, { status: t.status, live, activeRunId: t.activeRunId || (live && prev && prev.activeRunId) || null });
+  return prev;
+};
+const isActive = (t) => !!(t && (t.activeRunId || t.live || LIVE_RUN.has(t.status) || t.activityRunStatus));
+const stillGoing = (run) => LIVE_RUN.has(run.status) || run.status === "queued";
 const isBusy = (t) => isActive(t) || (t && t.status === "queued"); // a queued message is about to start
+const lastEnded = (p) => (p.runs || []).filter((r) => r.startedAt && END[r.status]).sort((a, b) => (a.ordinal || 0) - (b.ordinal || 0)).at(-1);
+const holdsEndOf = (runId) => (p) => {
+  const run = runId ? (p.runs || []).find((r) => r.id === runId) : lastEnded(p);
+  return !!run && (runId || holdsRunsAfter(p, run)) && (stillGoing(run) || holdsRunEnd(p, run));
+};
+const holdsEndsSince = (t, from, unseenRuns = []) => (p) => {
+  const ids = new Set((p.runs || []).map((r) => r.id));
+  return [t.latestRunId, ...unseenRuns].every((id) => !id || ids.has(id)) && holdsRunsSince(p, from);
+};
 async function buildEnd(ep, t, runId, opts = {}) { // -> { e } or { skip: reason }
   let p = opts.snap || null; // catch-up already read the thread once for all of its runs
-  for (let i = 0; i < 3 && !opts.snap; i++) { // the projection can trail the shell update by a moment
-    try { p = await threadSnap(ep, t.id); } catch (err) { return { skip: `couldn't read thread: ${err.message}` }; }
-    if (!p) return { skip: "thread gone" };
-    const r = runId && (p.runs || []).find((x) => x.id === runId);
-    if (!runId || !r || END[r.status] || !opts.live) break; await sleep(1500);
+  const namedRun = () => ((p && p.runs) || []).find((x) => x.id === runId);
+  let unread = null;
+  for (let i = 0; i < (opts.looks ? 1 : 3) && !opts.snap; i++) { // the projection can trail the shell update by a moment
+    unread = null;
+    try { p = await threadSnap(ep, t.id, holdsEndOf(runId)); if (!p) unread = "thread gone"; } catch (err) { unread = `couldn't read thread: ${err.message}`; }
+    const r = namedRun();
+    if (!opts.live || (!unread && (!runId || (r && !stillGoing(r))))) break;
+    rememberLook(t.id, runId); await sleep(LAG_STEP_MS);
   }
-  const ended = (p.runs || []).filter((r) => r.startedAt && END[r.status]).sort((a, b) => (a.ordinal || 0) - (b.ordinal || 0));
-  let run = (runId && (p.runs || []).find((r) => r.id === runId)) || ended.at(-1);
+  if (!unread && runId && !namedRun()) unread = "T3's thread data doesn't show this run yet";
+  if (unread) return { skip: unread, lookAgain: true };
+  if (opts.live && runId && stillGoing(namedRun())) return { skip: `run status ${namedRun().status}`, lookAgain: true };
+  const started = (p.runs || []).filter((r) => r.startedAt).sort((a, b) => (a.ordinal || 0) - (b.ordinal || 0));
+  const ended = started.filter((r) => END[r.status]);
+  const run = runId ? namedRun() : ended.at(-1);
   if (!run) return { skip: "no run" };
   if (!run.startedAt) return { skip: "run never started (removed from the queue)" };
-  const event = END[run.status] || (!isBusy(t) && END[t.status]); if (!event) return { skip: `run status ${run.status}` };
-  const delegated = t.id.startsWith(DELEGATED);
+  const event = END[run.status]; if (!event) return { skip: `run status ${run.status}` };
+  const delegated = isSubTask(t);
   if (delegated && event !== "thread.failed") return { skip: "sub-task thread that didn't fail" };
   const items = p.turnItems || [], txt = (x) => x.text ?? x.content ?? (x.message && x.message.text);
-  const said = items.filter((x) => x.type === "assistant_message" && typeof txt(x) === "string" && txt(x).trim());
-  const own = said.filter((x) => x.runId === run.id).at(-1), reply = own || said.at(-1);
-  const filterReply = own || (!items.some((x) => x.runId) && (ended.at(-1) || {}).id === run.id ? said.at(-1) : null); // T3 without run ids on items: the newest run's reply is the newest reply
-  const replyText = filterReply ? String(txt(filterReply)) : null; // the run's whole own reply, for listen.json filters only (never sent or saved)
+  const said = x => x.type === "assistant_message" && typeof txt(x) === "string" && /\S/.test(txt(x));
+  const own = items.findLast(x => x.runId === run.id && said(x));
+  const reply = own || (!items.some((x) => x.runId) && started.at(-1).id === run.id ? items.findLast(said) : null); // T3 without run ids on items: the newest run's reply is the newest reply
+  const replyText = reply ? String(txt(reply)) : null; // the run's whole own reply, for listen.json filters only (never sent or saved)
   // an old run is counted even when its thread has since started another one; only a fresh finish is dropped for a thread that is going on
   if (opts.since && endedAt(run) < (event === "thread.failed" && opts.failedSince ? opts.failedSince : opts.since)) return { skip: "ended before the listener's last run",
-    late: event !== "thread.failed" && opts.failedSince && endedAt(run) >= opts.failedSince ? { event, runId: run.id, title: t.title || t.id, projectId: t.projectId || null, completedAt: run.completedAt, replyText } : null };
-  if (event !== "thread.failed" && isBusy(t) && !opts.preview) return { skip: "thread is going on with its next queued message" };
+    late: event !== "thread.failed" && opts.failedSince && endedAt(run) >= opts.failedSince ? { event, runId: run.id, threadId: t.id, title: t.title || t.id, projectId: t.projectId || null, completedAt: run.completedAt, replyText } : null };
+  if (event !== "thread.failed" && isBusy(t) && !opts.preview) return { skip: "thread is going on with its next queued message", passedRun: run.id };
   const errItem = items.filter((x) => x.type === "error" && x.runId === run.id).at(-1);
   const errText = errItem ? (txt(errItem) || errItem.message || errItem.title) : t.lastError ? (t.lastError.message || "error") : null;
   const done = run.completedAt || new Date().toISOString(), m = meta.threads.get(t.id) || {};
-  const e = { event, kind: event.replace(".", "-"), machine: C.machine, threadId: t.id, title: t.title || m.title || t.id, project: meta.projects.get(t.projectId || m.projectId) || null, projectId: t.projectId || m.projectId || null,
+  const e = { event, kind: event.replace(".", "-"), machine: C.machine, threadId: t.id, title: t.title || m.title || t.id, project: meta.projects.get(t.projectId || m.projectId) || null, projectId: t.projectId || m.projectId || null, ...ownerFields(t.id),
     delegated, runId: run.id, status: run.status, threadStatus: t.status || null, startedAt: run.startedAt, completedAt: done, completedAtLocal: localTime(done),
     durationSec: run.startedAt ? Math.max(0, Math.round((Date.parse(done) - Date.parse(run.startedAt)) / 1000)) : null,
     lastReply: reply ? trim(txt(reply), 600) : null, ...(event === "thread.failed" && errText ? { error: trim(String(errText), 300) } : {}) };
-  return { e, run, replyText };
+  return { e, run, replyText, requests: p.runtimeRequests };
 }
 // ---------- usage-limit auto-resume ----------
 // When a run fails on a usage limit in a watched project (autoresume.json "projects", none by default) or in a thread
 // T3 Tots started (started-here.json, written by `t3ctl new`), arm T3's own "Resume at reset" for it (same command the
 // banner button sends) and add autoResumeSet to the failed event. Sub-task threads are left alone.
 const AUTO = path.join(DIR, "autoresume.json"), STARTED = path.join(DIR, "started-here.json");
+const loadAuto = makeJsonCache();
 function autoResumeWanted(t) {
-  if (t.id.startsWith(DELEGATED)) return false;
-  const cfg = readJSON(AUTO, {}) || {}; if (cfg.enabled === false) return false;
+  if (isSubTask(t)) return false;
+  const cfg = loadAuto(AUTO); if (cfg.enabled === false) return false;
   const projects = (Array.isArray(cfg.projects) ? cfg.projects : []).map((x) => String(x).toLowerCase());
   const proj = String(meta.projects.get(t.projectId) || "").toLowerCase();
-  return (proj && projects.includes(proj)) || !!(readJSON(STARTED, {}) || {})[t.id];
+  return (proj && projects.includes(proj)) || Object.hasOwn(loadStarted(), t.id);
 }
 function wsRpc(ep, tag, payload) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`${ep.base.replace("http", "ws")}/ws?orchestrationProtocol=2`, { headers: ep.H });
     let settled = false;
-    const done = (fn, val) => {
-      if (settled) return;
-      settled = true; clearTimeout(to);
-      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
-      try { ws.close(); } catch {}
-      fn(val);
-    };
+    const done = (fn, v) => { if (settled) return; settled = true; clearTimeout(to); try { ws.close(); } catch {} fn(v); };
     const to = setTimeout(() => done(reject, new Error("rpc timeout")), 30000);
     ws.onopen = () => ws.send(JSON.stringify({ _tag: "Request", id: "1", tag, payload, headers: [] }));
     ws.onmessage = (ev) => {
       let ms; try { ms = JSON.parse(ev.data); } catch { return done(reject, new Error("unreadable reply from T3")); }
       if (!Array.isArray(ms)) ms = [ms];
-      for (const m of ms) { if (m._tag === "Ping") ws.send(JSON.stringify({ _tag: "Pong" }));
-        if (m._tag === "Exit" && m.requestId === "1") return m.exit._tag === "Success" ? done(resolve, m.exit.value) : done(reject, new Error(JSON.stringify(m.exit.cause || m.exit).slice(0, 300)));
+      for (const m of ms) {
+        if (!m || typeof m !== "object") continue;
+        if (m._tag === "Ping") ws.send(JSON.stringify({ _tag: "Pong" }));
+        if (m._tag === "Exit" && m.requestId === "1") { return (m.exit && m.exit._tag === "Success") ? done(resolve, m.exit.value) : done(reject, new Error(JSON.stringify((m.exit && m.exit.cause) || m.exit || m).slice(0, 300))); }
         if (m._tag === "Defect") return done(reject, new Error("defect")); } };
     ws.onerror = (e) => done(reject, new Error(`ws error ${e.message || ""}`));
-    ws.onclose = (ev) => done(reject, new Error(`ws closed before reply (code ${ev.code || 0})`));
+    ws.onclose = () => done(reject, new Error("ws closed"));
   });
 }
 // usageLimitFields: webhook fields for a usage-limit stop. lastErrorClass / usageLimitResetAt
@@ -925,10 +1146,11 @@ function usageLimitFields(t, run) {
     ...(armed || !busy ? {} : { autoResumeNote: "thread is already busy" }) };
 }
 async function armResume(ep, threadId, run) { // -> { usageLimit, autoResumeSet, ... } or null
+  if (run && run.lastErrorClass && run.lastErrorClass !== "usage_limit") return null;
   let t = null;
   for (let i = 0; i < 3 && !shellReadyToArm(t); i++) {
     if (i) await sleep(1500);
-    try { const r = await fetchWithTimeout(`${ep.base}/api/orchestration/shell`, { headers: ep.H }); const sh = r.ok ? await r.json() : {}; for (const p of sh.projects || []) if (!meta.projects.has(p.id)) meta.projects.set(p.id, p.title); t = (sh.threads || []).find((x) => x.id === threadId) || null; } catch {}
+    try { const r = await fetch(`${ep.base}/api/orchestration/shell`, { headers: ep.H, signal: AbortSignal.timeout(15000) }); const sh = r.ok ? await r.json() : {}; for (const p of sh.projects || []) if (!meta.projects.has(p.id)) meta.projects.set(p.id, p.title); t = (sh.threads || []).find((x) => x.id === threadId) || null; } catch {}
   }
   const fields = usageLimitFields(t, run);
   if (!fields) return null; // not a usage-limit stop
@@ -949,89 +1171,117 @@ async function armResume(ep, threadId, run) { // -> { usageLimit, autoResumeSet,
     return { ...fields, autoResumeSet: true, resumeAt: resetAt, resumeAtLocal: localTime(resetAt) };
   } catch (err) { log(`usage limit in "${clean(t.title)}": couldn't arm resume-at-reset: ${err.message}`); return { ...fields, autoResumeSet: false, autoResumeNote: `arm failed: ${trim(err.message, 160)}` }; }
 }
-function countLate(t, late) { // a finish or cancel from the outage, before the catch-up window: counted once, never sent on its own
+function countLate(t, late, deferSave = false) {
   if (S.finished[late.runId]) return;
   if (!filterDecision(C.filters, late.event, late.replyText).skip) for (const b of targetsFor(late)) noteMissed(b.st.missed, { title: clean(late.title), completedAt: late.completedAt });
-  S.finished[late.runId] = { threadId: t.id, at: Date.now() }; saveState();
+  S.finished[late.runId] = { threadId: t.id, at: Date.now() };
+  if (!deferSave) saveSoon();
+}
+const unreadOf = (threadId) => ({ from: Date.now() - 120000, unseenRuns: [], wholeWindow: false, ...S.unread[threadId] });
+function keepUnread(threadId, unread) {
+  if (unread.unseenRuns.length || unread.wholeWindow) S.unread[threadId] = unread; else delete S.unread[threadId];
+}
+function rememberLook(threadId, runId) {
+  const unread = unreadOf(threadId); if (unread.unseenRuns.includes(runId)) return;
+  keepUnread(threadId, { ...unread, unseenRuns: [...unread.unseenRuns, runId] }); saveSoon();
+}
+function endLook(threadId, runId) {
+  const unread = unreadOf(threadId);
+  keepUnread(threadId, { ...unread, unseenRuns: unread.unseenRuns.filter((id) => id !== runId) });
 }
 const reporting = new Set(); // runs being reported right now: catch-up and the live stream run side by side
 async function reportEnd(ep, t, runId, opts = {}) {
-  if (runId && (S.finished[runId] || reporting.has(runId))) return;
+  if (runId && S.finished[runId]) return endLook(t.id, runId);
+  if (runId && reporting.has(runId)) return;
   if (runId) reporting.add(runId);
   try {
   if (!runId && opts.since) { // catch-up: every ended run in the window, not only the newest
-    let p = null;
-    try { p = await threadSnap(ep, t.id); } catch (err) { if (VERBOSE) log(`run end in "${clean(t.title)}" not reported: couldn't read thread: ${err.message}`); return; }
+    let p = opts.snap || null;
+    if (!p) {
+      try { p = await threadSnap(ep, t.id, holdsEndsSince(t, opts.failedSince || opts.since)); } catch (err) { if (VERBOSE) log(`run end in "${clean(t.title)}" not reported: couldn't read thread: ${err.message}`); return; }
+    }
     if (!p) { if (VERBOSE) log(`run end in "${clean(t.title)}" not reported: thread gone`); return; }
-    const ended = (p.runs || []).filter((r) => r.startedAt && END[r.status]).sort((a, b) => (a.ordinal || 0) - (b.ordinal || 0));
+    const earliest = opts.failedSince || opts.since;
+    const ended = (p.runs || []).filter(r => r.startedAt && END[r.status] && endedAt(r) >= earliest)
+      .sort((a, b) => (a.ordinal || 0) - (b.ordinal || 0));
     for (const run of ended) await reportEnd(ep, t, run.id, { ...opts, snap: p });
     return;
   }
-  const { e, skip, run, replyText, late } = await buildEnd(ep, t, runId, opts);
-  if (late) countLate(t, late);
-  if (!e) { if (VERBOSE) log(`run end in "${clean(t.title)}" not reported: ${skip}`); return; }
+  const { e, skip, passedRun, run, replyText, late, requests, lookAgain } = await buildEnd(ep, t, runId, opts);
+  if (late) countLate(t, late, !!opts.deferSave);
+  const looks = (opts.looks || 0) + 1;
+  if (lookAgain && opts.live && looks <= LAG_LOOKS && runSeen.has(t.id)) { setTimeout(() => reportEnd(ep, t, runId, { ...opts, looks }).catch((err) => log("error:", err.message)), LAG_LOOK_MS).unref(); return; }
+  if (opts.live && !lookAgain) endLook(t.id, runId);
+  if (passedRun && opts.live && !S.finished[passedRun]) { S.finished[passedRun] = { threadId: t.id, at: Date.now() }; saveState(); }
+  if (!e) { if (VERBOSE || (lookAgain && opts.live)) log(`run end in "${clean(t.title)}" not reported: ${skip}`); return; }
   if (S.finished[e.runId]) return;
   if (e.event === "thread.failed" && !e.delegated) { const a = await armResume(ep, t.id, run); if (a) Object.assign(e, { usageLimit: true }, a); }
   cleanEvent(e); // before it is saved: listen-state.json never holds a raw title, project or reply
   const { skip: why, note } = filterDecision(C.filters, e.event, replyText);
   if (note) log(`${e.event} "${clean(e.title)}" ${e.runId.slice(-12)} is sent: ${note}`);
   if (why) { S.finished[e.runId] = { threadId: t.id, at: Date.now() }; saveState(); log(`not sent: ${e.event} "${clean(e.title)}" ${e.runId.slice(-12)} (${why})`); return; } // marked reported, so catch-up skips it too
-  S.finished[e.runId] = { threadId: t.id, at: Date.now(), e }; saveState(); await deliver(e, { needsYou: e.delegated && !!usageLimitFields(t, run) });
+  S.finished[e.runId] = { threadId: t.id, at: Date.now(), e }; saveSoon(); await deliver(e, { needsYou: e.delegated && !!usageLimitFields(t, run) });
+  return requests;
   } finally { if (runId) reporting.delete(runId); }
 }
 async function checkFinish(ep, t, prev) {
-  if (!prev || !isActive(prev)) return; // only a run that we saw running or starting
+  if (!prev || !isActive(prev)) return; // only a run that we saw active (running, starting, preparing, or waiting)
   const now = t.activeRunId || null;
   if (prev.activeRunId && prev.activeRunId === now) return; // same run still going
-  if (!prev.activeRunId && isBusy(t)) return; // still starting
-  await reportEnd(ep, t, prev.activeRunId, { live: true });
+  if (isActive(t) && (!now || now === prev.activeRunId)) return; // still live (e.g. running -> waiting) on the same run
+  if (!prev.activeRunId && isBusy(t)) return; // still starting or waiting
+  if (isSubTask(t) && END[t.status] && END[t.status] !== "thread.failed") return;
+  return reportEnd(ep, t, prev.activeRunId || t.latestRunId || null, { live: true });
 }
-function pruneFinished() { const cut = Date.now() - 14 * 864e5; for (const [k, v] of Object.entries(S.finished)) if (!v.at || v.at < cut) delete S.finished[k];
+function pruneFinished() {
+  const refTime = Number.isFinite(S.lastAlive) && S.lastAlive > 0 ? S.lastAlive : Date.now();
+  const pendingCut = Date.now() - 14 * 864e5;
+  for (const [id, { from }] of Object.entries(S.unread)) if (!(from > pendingCut)) delete S.unread[id];
+  const deliveredCut = Math.min(refTime - 6 * 36e5, ...Object.values(S.unread).map((u) => u.from));
+  for (const [k, v] of Object.entries(S.finished)) {
+    const cut = (v && (v.e || v.parked)) ? pendingCut : deliveredCut;
+    if (!v || !v.at || v.at < cut) delete S.finished[k];
+  }
   const keep = Math.max(14 * 864e5, C.repeatFailureMs);
-  for (const [k, r] of Object.entries(S.failRepeat)) if (!(C.repeatFailureMs > 0) || !(r.at > Date.now() - keep)) delete S.failRepeat[k]; }
-// lastAlive is a connected-session watermark: the last message T3 sent while listening. Do not advance it while the socket
-// is down or silent, or catch-up `since` shrinks to ~2 min and finishes from a longer outage are skipped.
+  for (const [k, r] of Object.entries(S.failRepeat)) if (!(C.repeatFailureMs > 0) || !(r.at > Date.now() - keep)) delete S.failRepeat[k];
+}
 let listening = false, liveGen = 0, heardAt = 0;
 const endedAt = (run, now = Date.now()) => { const t = Date.parse(run && run.completedAt); return Number.isFinite(t) ? t : now; };
 const tickLastAlive = (open, lastAlive, heard) => open && heard > (lastAlive || 0) ? heard : lastAlive;
-// afterSnapshotListen: stamp listening/lastAlive only if this snapshot's socket is still the live one.
-// onclose increments liveGen and sets listening=false; a late in-flight snapshot must not undo that.
 const afterSnapshotListen = ({ socketOpen, gen, liveGen: g, lastAlive, now = Date.now() }) =>
   (socketOpen && gen === g) ? { listening: true, lastAlive: now } : { listening: false, lastAlive };
-// catchUpSince: report run ends after this time on restart. lastAlive minus 2 minutes, never earlier than catchUpMinutes before
-// the start when listen.json sets it; 0 = first run with this feature, nothing to catch up on. The cap is for finishes and
-// cancels only: failures are caught up back to lastAlive, so a usage-limit stop from the outage still gets Resume at reset armed.
 const catchUpSince = (lastAlive, start, catchUpMinutes) => { const s = lastAlive ? lastAlive - 120000 : 0;
   return s && catchUpMinutes !== null && catchUpMinutes !== undefined ? Math.max(s, start - catchUpMinutes * 60000) : s; };
 let resentSaved = false;
-const catchUpThreads = (threads, since) => (threads || []).filter((t) => Date.parse(t.updatedAt || 0) > since); // busy too: failed always fires
+const catchUpThreads = (threads, since) => (threads || []).filter((t) => Date.parse(t.updatedAt || 0) > since);
+const HEARTBEAT_MS = posEnv("T3LISTEN_HEARTBEAT_MS", 25000), SILENT_MS = 3 * HEARTBEAT_MS, CLOSE_GRACE_MS = Math.min(5000, HEARTBEAT_MS);
+const MAX_SILENT_RECONNECTS = posEnv("T3LISTEN_MAX_SILENT_RECONNECTS", 3);
+const UNHEALTHY_EVERY_MS = 3600e3, MAX_STARTS_PER_HOUR = 3;
+const startsLastHour = (st, now = Date.now()) => (Array.isArray(st && st.starts) ? st.starts : []).filter((t) => Number.isFinite(t) && t > now - 3600e3);
+const ALIVE_TICK_MS = 300000, LAST_ALIVE_WRITE_MS = posEnv("T3LISTEN_ALIVE_WRITE_MS", 3600e3);
+const aliveIsDue = (next, savedAt, changedAt, everyMs = LAST_ALIVE_WRITE_MS) => changedAt > savedAt && next - savedAt >= everyMs;
 setInterval(() => {
   if (DRY || !C) return;
   const next = tickLastAlive(listening, S.lastAlive, heardAt);
   if (next === S.lastAlive) return;
-  S.lastAlive = next; try { saveState(); } catch {};
-}, 60000).unref();
+  S.lastAlive = next;
+  if (aliveIsDue(next, lastSavedAlive, changeHeardAt)) saveAlive(next);
+}, Math.min(ALIVE_TICK_MS, LAST_ALIVE_WRITE_MS)).unref();
 
-// T3 answers each Ping, so three heartbeats of silence mean the connection is dead. On a half-open socket Node's WebSocket
-// stays CLOSING after close() and onclose never fires, so nothing would reconnect. A close that hasn't finished within
-// CLOSE_GRACE_MS ends the process with code 1: launchd, systemd and the Windows logon task start a fresh
-// listener, and its catch-up covers the gap.
-const HEARTBEAT_MS = +process.env.T3LISTEN_HEARTBEAT_MS || 25000, SILENT_MS = 3 * HEARTBEAT_MS, CLOSE_GRACE_MS = Math.min(5000, HEARTBEAT_MS);
-const UNHEALTHY_EVERY_MS = 3600e3, MAX_STARTS_PER_HOUR = 3, startsLastHour = (st, now = Date.now()) => (st.starts || []).filter((t) => t > now - 3600e3);
-// listener.unhealthy goes to the main bot only, at most once an hour, so a T3 that keeps going silent doesn't flood the chat
 async function reportUnhealthy(reason, detail) {
-  if (Date.now() - (+S.unhealthyAt || 0) < UNHEALTHY_EVERY_MS) return;
-  const e = { event: "listener.unhealthy", kind: "listener-unhealthy", machine: C.machine, reason, lastAlive: S.lastAlive ? new Date(S.lastAlive).toISOString() : null,
+  if (Date.now() - (+S.unhealthyAt || 0) < UNHEALTHY_EVERY_MS) return false;
+  if (!DRY && mainBot.paused()) return false;
+  const aliveIso = Number.isFinite(S.lastAlive) && S.lastAlive > 0 ? new Date(S.lastAlive).toISOString() : null;
+  const e = { event: "listener.unhealthy", kind: "listener-unhealthy", machine: C.machine, reason, lastAlive: aliveIso,
     startsLastHour: startsLastHour(S).length, text: `T3 Tots listener unhealthy on ${C.machine}: ${detail}`, sentAt: new Date().toISOString(), eventId: crypto.randomUUID() };
   if (DRY) return log("DRY-RUN payload " + JSON.stringify(e));
-  const r = await post(e, { config: C });
+  const prevUnhealthyAt = S.unhealthyAt;
+  S.unhealthyAt = Date.now(); writeState();
+  const r = await mainBot.post(e);
+  if (r.pauseMs) mainBot.pause(r.pauseMs);
   log(r.ok ? `sent listener.unhealthy (${reason}) -> HTTP ${r.status}` : `listener.unhealthy (${reason}) not sent: ${r.status ? `webhook answered HTTP ${r.status}` : `webhook not reachable (${r.body})`}`);
-  if (r.ok) { S.unhealthyAt = Date.now(); saveState(); }
-}
-async function quitSilent(last) {
-  log(`T3_SILENT: nothing from T3 since ${new Date(last).toISOString()} and the connection won't close; exiting so the service starts a fresh listener`);
-  try { await reportUnhealthy("t3-silent", `T3 stopped answering at ${localTime(new Date(last).toISOString())}; the listener restarts and catches up`); } catch (err) { log("error:", err.message); }
-  process.exit(1);
+  if (!r.ok) { S.unhealthyAt = prevUnhealthyAt; saveState(); }
+  return r.ok;
 }
 
 function watchConnection(ms) {
@@ -1074,39 +1324,111 @@ function connect(ep, noteActivity) {
   return new Promise((resolve) => {
     const ws = new WebSocket(`${ep.base.replace("http", "ws")}/ws?orchestrationProtocol=2`, { headers: ep.H });
     const gen = ++liveGen;
-    let first = true, last = Date.now(), busy = Promise.resolve(), closed = false; const id = String(Date.now());
-    const work = (fn) => { busy = busy.then(fn).catch((err) => log("error:", err.message)); };
+    let first = true, last = Date.now(), busy = Promise.resolve(), closed = false, settled = false, graceTimer = null;
+    const id = String(Date.now());
+    const pending = new Map(), waiting = [];
+    let active = 0;
+    const runThread = async (run) => {
+      if (active < 6) active++;
+      else await new Promise(resolve => waiting.push(resolve));
+      try { await run(); }
+      finally { if (waiting.length) waiting.shift()(); else active--; }
+    };
+    const report = (err) => log("error:", err.message);
+    const startup = new Map();
+    const start = (key, run) => {
+      const next = runThread(run).catch(report);
+      startup.set(key, next);
+      next.then(() => startup.delete(key));
+      return next;
+    };
+    const drain = () => Promise.all([busy.then(() => Promise.all(startup.values())), ...pending.values()]);
+    const work = (v) => {
+      const key = v?.kind === "thread.updated" ? v.thread?.id : v?.kind === "thread.removed" ? v.threadId : null;
+      const run = () => onItem(ep, v, first && v.kind === "snapshot" && (first = false, true), { ws, gen, start });
+      if (!key) {
+        busy = drain().then(run).catch(report);
+        pending.clear();
+        return;
+      }
+      const next = (pending.get(key) || busy.then(() => startup.get(key))).then(() => runThread(run)).catch(report);
+      pending.set(key, next);
+      next.then(() => { if (pending.get(key) === next) pending.delete(key); });
+    };
+    const finish = (result) => {
+      if (settled) return;
+      settled = true; closed = true; listening = false;
+      if (liveGen === gen) liveGen++;
+      clearInterval(hb); clearTimeout(graceTimer);
+      drain().then(() => resolve(result));
+    };
     const hb = setInterval(() => {
       if (Date.now() - last <= SILENT_MS) { try { ws.send(JSON.stringify({ _tag: "Ping" })); } catch {} return; }
-      clearInterval(hb); log("T3 stopped answering; reconnecting"); ws.close();
-      setTimeout(() => { if (!closed) quitSilent(last); }, CLOSE_GRACE_MS);
+      clearInterval(hb); log("T3 stopped answering; reconnecting");
+      try { ws.close(); } catch {}
+      graceTimer = setTimeout(() => {
+        if (closed) return;
+        log(`T3_SILENT: nothing from T3 since ${new Date(last).toISOString()} and the connection won't close; abandoning socket and reconnecting`);
+        finish({ ok: false, silent: true, last, recovered: !first });
+      }, CLOSE_GRACE_MS);
     }, HEARTBEAT_MS);
-    ws.onopen = () => { log(`connected to T3 at ${ep.base}`); ws.send(JSON.stringify({ _tag: "Request", id, tag: "orchestration.subscribeShell", payload: {}, headers: [] })); };
+    ws.onopen = () => { if (!closed) { log(`connected to T3 at ${ep.base}`); ws.send(JSON.stringify({ _tag: "Request", id, tag: "orchestration.subscribeShell", payload: {}, headers: [] })); } };
     ws.onmessage = (ev) => {
+      if (closed) return;
       last = heardAt = Date.now(); let msgs; try { msgs = JSON.parse(ev.data); } catch { return; } if (!Array.isArray(msgs)) msgs = [msgs];
       for (const m of msgs) {
-        if (!m || typeof m._tag !== "string") continue;
-        // A failed upgrade, auth probe or reconnect attempt cannot keep the watchdog alive.
-        noteActivity();
+        if (!m || typeof m !== "object") continue;
+        if (typeof m._tag === "string") noteActivity?.();
         if (m._tag === "Ping") { ws.send(JSON.stringify({ _tag: "Pong" })); continue; }
         if (m._tag === "Exit" || m._tag === "Defect") { log("T3 ended the stream:", clean(JSON.stringify(m.exit || m)).slice(0, 300)); ws.close(); continue; }
         if (m._tag !== "Chunk") continue;
         ws.send(JSON.stringify({ _tag: "Ack", requestId: m.requestId }));
-        for (const v of m.values || []) work(() => onItem(ep, v, first && v.kind === "snapshot" && (first = false, true), { ws, gen }));
+        for (const v of m.values || []) work(v);
       }
     };
-    const done = () => {
-      if (closed) return;
-      closed = true; listening = false; if (liveGen === gen) liveGen++; clearInterval(hb);
-      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
-      busy.then(() => resolve(!first));
-    };
-    ws.onerror = () => { if (ws.readyState === 0) done(); }; ws.onclose = done;
+    ws.onerror = () => {};
+    ws.onclose = () => finish({ ok: !first, silent: false });
   });
 }
 // Catch-up after a restart or reconnect can take minutes on a large T3 (one read per thread that changed). It runs beside the
 // live stream, so a question or failure that happens meanwhile is sent at once. One catch-up at a time: a reconnect waits its turn.
 let catchUpChain = Promise.resolve();
+function missesLatestRun(snap, t) {
+  if (!t.latestRunId) return false;
+  const run = (snap.runs || []).find((r) => r.id === t.latestRunId);
+  return !run || (!isBusy(t) && !!run.startedAt && stillGoing(run));
+}
+async function reportEndsSince(ep, threads, since, failedSince) {
+  for (let i = 0; i < threads.length; i += 6) {
+    const chunk = threads.slice(i, i + 6);
+    const snaps = await Promise.all(chunk.map((t) => {
+      const { from, unseenRuns } = unreadOf(t.id);
+      return threadSnap(ep, t.id, holdsEndsSince(t, Math.min(from, failedSince), unseenRuns)).catch((err) => ({ __err: err }));
+    }));
+    for (let j = 0; j < chunk.length; j++) {
+      const snap = snaps[j], { id, title } = chunk[j], unread = unreadOf(id), from = Math.min(unread.from, failedSince);
+      const latest = !isBusy(chunk[j]) && chunk[j].latestRunId;
+      keepUnread(id, { ...unread, from, wholeWindow: true, unseenRuns: [...new Set([...unread.unseenRuns, ...(latest ? [latest] : [])])] });
+      if (!snap || snap.__err) { if (VERBOSE) log(`run end in "${clean(title)}" not reported yet: ${snap ? `couldn't read thread: ${snap.__err.message}` : "T3 returned no thread"}`); continue; }
+      await reportEnd(ep, chunk[j], null, { since, failedSince: from, snap, deferSave: true });
+      const ended = new Set((snap.runs || []).filter((r) => !stillGoing(r)).map((r) => r.id));
+      const seenSince = unreadOf(id), wholeWindow = missesLatestRun(snap, chunk[j]);
+      if (latest && !wholeWindow) ended.add(latest);
+      keepUnread(id, { ...seenSince, unseenRuns: seenSince.unseenRuns.filter((runId) => runId && !ended.has(runId)), wholeWindow });
+    }
+    saveState();
+  }
+}
+async function retryUnread(ep, threads, since, failedSince, gen) {
+  for (let looks = 0; looks < LAG_LOOKS; looks++) {
+    const left = () => threads.filter((t) => S.unread[t.id]);
+    if (!left().length) return;
+    await sleep(LAG_LOOK_MS);
+    if (gen !== liveGen) return;
+    await reportEndsSince(ep, left(), since, failedSince);
+  }
+  log(`T3 hasn't shown every run end in ${Object.keys(S.unread).length} thread(s) that changed while the listener was away; they are read again at the next reconnect`);
+}
 async function catchUp(ep, threads, ctx) {
   catchingUp = true;
   try {
@@ -1117,69 +1439,168 @@ async function catchUp(ep, threads, ctx) {
     const since = catchUpSince(S.lastAlive, Date.now(), C.catchUpMinutes), failedSince = catchUpSince(S.lastAlive, Date.now(), null); // 0 on the first run with this feature: nothing to catch up on
     // idle finished threads have status like "idle", not completed/failed; buildEnd skips runs completed before since
     // look at busy threads too so a failed end from downtime is still reported (failed always fires)
-    if (failedSince) for (const t of catchUpThreads(threads, failedSince)) await reportEnd(ep, t, null, { since, failedSince });
+    if (failedSince) {
+      const present = new Set(threads.map((t) => t.id));
+      for (const id of Object.keys(S.unread)) if (!present.has(id)) delete S.unread[id];
+      const due = new Set([...catchUpThreads(threads, failedSince), ...threads.filter((t) => S.unread[t.id])]);
+      await reportEndsSince(ep, [...due], since, failedSince);
+      retryUnread(ep, threads, since, failedSince, ctx.gen).catch((err) => log("error:", err.message));
+    }
   } finally { catchingUp = false; }
   for (const b of bots.values()) { if (!b.main) await b.retryRound(); else await b.flushMissed(); } // the other bots resend what they kept, then every bot sends its summary
   const next = afterSnapshotListen({ socketOpen: !!(ctx.ws && ctx.ws.readyState === 1), gen: ctx.gen, liveGen, lastAlive: S.lastAlive, now: heardAt });
   listening = next.listening;
-  if (next.listening) { S.lastAlive = next.lastAlive; saveState(); }
+  if (next.listening) { S.lastAlive = next.lastAlive; writeState(); saveAlive(S.lastAlive); }
 }
+const noteThread = (t) => {
+  const prev = meta.threads.get(t.id) || {};
+  meta.threads.set(t.id, {
+    title: t.title,
+    projectId: t.projectId,
+    parent: (t.lineage && t.lineage.parentThreadId) || prev.parent || null,
+    rel: (t.lineage && t.lineage.relationshipToParent) ?? prev.rel ?? null,
+    root: (t.lineage && t.lineage.rootThreadId) || prev.root || t.id,
+  });
+};
+const ownerFields = (threadId) => {
+  const { parent = null, root = threadId } = meta.threads.get(threadId) || {};
+  return { parentThreadId: parent, rootThreadId: root, rootTitle: (meta.threads.get(root) || {}).title || null };
+};
+const pruneThreadMaps = (maps, keep) => { for (const m of maps) for (const id of [...m.keys()]) if (!keep.has(id)) m.delete(id); };
+const keepWithLineage = (ids, threadMap) => {
+  const keep = new Set(ids);
+  for (const startId of [...keep]) {
+    for (let id = startId, hop = 0; id && hop < 10; hop++) {
+      const info = threadMap.get(id);
+      if (!info || !info.parent) break;
+      keep.add(info.parent);
+      id = info.parent;
+    }
+  }
+  return keep;
+};
+const reqId = (t) => (t && t.pendingRuntimeRequest && !t.pendingRuntimeRequest.userOnly ? t.pendingRuntimeRequest.id : null);
 async function onItem(ep, v, full, ctx = {}) {
   if (v.kind === "snapshot") {
     for (const p of v.snapshot.projects || []) meta.projects.set(p.id, p.title);
     if (!full) return; // later snapshots are project-metadata refreshes with no threads
     const live = new Set();
-    for (const t of v.snapshot.threads || []) { live.add(t.id); meta.threads.set(t.id, { title: t.title, projectId: t.projectId }); known.set(t.id, pendingRequestId(t)); }
-    const check = new Set([...v.snapshot.threads.filter((t) => pendingRequestId(t)).map((t) => t.id), ...Object.values(S.sent).map((s) => s.threadId)]);
-    for (const tid of check) await reconcile(ep, tid, { startup: true, ...(live.has(tid) ? (known.get(tid) ? { expect: known.get(tid) } : {}) : { gone: "archived-or-deleted" }) });
+    for (const t of v.snapshot.threads || []) { live.add(t.id); noteThread(t); known.set(t.id, reqId(t)); }
+    const check = new Set([...v.snapshot.threads.filter((t) => reqId(t)).map((t) => t.id), ...Object.values(S.sent).map((s) => s.threadId)]);
+    const initial = [];
+    for (const tid of check) {
+      const opts = live.has(tid) ? { expect: known.get(tid) } : { gone: "archived-or-deleted" };
+      const run = () => reconcile(ep, tid, { startup: true, ...opts });
+      if (DRY || ONCE) await run();
+      else initial.push(ctx.start(tid, run));
+    }
+    const liveOrCheck = new Set([...live, ...check]);
+    pruneThreadMaps([known, runSeen], liveOrCheck);
+    pruneThreadMaps([meta.threads], keepWithLineage(liveOrCheck, meta.threads));
     for (const t of v.snapshot.threads || []) noteRun(t);
     const watching = () => log(`watching ${live.size} threads (${[...runSeen.values()].filter(isActive).length} running); ${Object.values(S.sent).filter((s) => !s.skipped).length} open question(s) sent, ${Object.values(S.sent).filter((s) => s.skipped).length} older one(s) skipped; run ends on`);
     if (DRY) watching();
-    else { pruneFinished(); saveState(); catchUpChain = catchUpChain.then(() => catchUp(ep, v.snapshot.threads, ctx)).then(watching).catch((err) => log("error:", err.message)); }
+    else {
+      pruneFinished();
+      catchUpChain = Promise.all([catchUpChain, ...initial]).then(() => {
+        saveState();
+        return catchUp(ep, v.snapshot.threads, ctx);
+      }).then(watching).catch((err) => log("error:", err.message));
+    }
   } else if (v.kind === "project.updated") meta.projects.set(v.project.id, v.project.title);
   else if (v.kind === "thread.updated") {
-    const t = v.thread; meta.threads.set(t.id, { title: t.title, projectId: t.projectId });
-    if (v.location === "archive") { if (Object.values(S.sent).some((s) => s.threadId === t.id)) await reconcile(ep, t.id, { gone: "archived" }); known.delete(t.id); runSeen.delete(t.id); return; }
+    changeHeardAt = Date.now();
+    const t = v.thread; noteThread(t);
+    if (v.location === "archive") { if (Object.values(S.sent).some((s) => s.threadId === t.id)) await reconcile(ep, t.id, { gone: "archived" }); known.delete(t.id); runSeen.delete(t.id); if (![...meta.threads.values()].some((x) => x.parent === t.id)) meta.threads.delete(t.id); return; }
     const prevRun = noteRun(t);
     if (VERBOSE && prevRun && (prevRun.status !== t.status || prevRun.activeRunId !== (t.activeRunId || null))) log(`thread.updated "${clean(t.title)}" status ${prevRun.status} -> ${t.status}, run ${prevRun.activeRunId ? prevRun.activeRunId.slice(-12) : "-"} -> ${t.activeRunId ? t.activeRunId.slice(-12) : "-"}`);
-    await checkFinish(ep, t, prevRun);
-    const now = pendingRequestId(t), before = known.has(t.id) ? known.get(t.id) : null; known.set(t.id, now);
-    const tracked = Object.values(S.sent).filter((s) => s.threadId === t.id && !s.skipped).length;
-    if (VERBOSE && (tracked || now !== before)) log(`thread.updated "${clean(t.title)}" pending ${before ? before.slice(-12) : "-"} -> ${now ? now.slice(-12) : "-"} (tracked ${tracked})`);
-    if (now || now !== before || tracked > 0) await reconcile(ep, t.id, { expect: now });
-  } else if (v.kind === "thread.removed") { known.delete(v.threadId); runSeen.delete(v.threadId); if (Object.values(S.sent).some((s) => s.threadId === v.threadId)) await reconcile(ep, v.threadId, { gone: "deleted" }); }
+    const requests = await checkFinish(ep, t, prevRun);
+    const now = reqId(t), before = known.has(t.id) ? known.get(t.id) : null; known.set(t.id, now);
+    const tracked = Object.values(S.sent).filter((s) => s.threadId === t.id && !s.skipped && !s.closing);
+    if (VERBOSE && (tracked.length || now !== before)) log(`thread.updated "${clean(t.title)}" pending ${before ? before.slice(-12) : "-"} -> ${now ? now.slice(-12) : "-"} (tracked ${tracked.length})`);
+    if (now !== before || tracked.length > 1 || (tracked.length === 1 && !now)) {
+      const resolved = !now && before && tracked.length === 1 && S.sent[before] === tracked[0] &&
+        requests?.some(r => r.id === before && r.status === "resolved") && !requests.some(wanted);
+      await reconcile(ep, t.id, { expect: now, snap: resolved ? { runtimeRequests: requests } : null });
+    }
+  } else if (v.kind === "thread.removed") { known.delete(v.threadId); runSeen.delete(v.threadId); if (Object.values(S.sent).some((s) => s.threadId === v.threadId)) await reconcile(ep, v.threadId, { gone: "deleted" }); if (![...meta.threads.values()].some((x) => x.parent === v.threadId)) meta.threads.delete(v.threadId); }
 }
 
 async function run() {
   requireNode22("run");
   C = loadConfig();
   if (!DRY) {
-    const other = +(fs.existsSync(PID) && fs.readFileSync(PID, "utf8")); if (other && other !== process.pid && pidIsListener(other)) die("ALREADY_RUNNING", `another t3listen is running (pid ${other})`);
-    fs.writeFileSync(PID, String(process.pid)); process.on("exit", () => { try { if (+fs.readFileSync(PID, "utf8") === process.pid) fs.unlinkSync(PID); } catch {} });
-    S = readJSON(STATE, { sent: {} }); S.sent = S.sent || {}; S.finished = S.finished || {}; S.failRepeat = S.failRepeat || {}; S.missed = { ...newMissed(), ...S.missed };
+    withFileLock(PID, () => {
+      let other;
+      try { other = +fs.readFileSync(PID, "utf8"); } catch (e) { if (e.code !== "ENOENT") throw e; }
+      if (other && other !== process.pid && pidIsListener(other)) die("ALREADY_RUNNING", `another t3listen is running (pid ${other})`);
+      fs.writeFileSync(PID, String(process.pid), { mode: 0o600 });
+    }, { waitMs: 0, busy: () => die("ALREADY_RUNNING", "another t3listen is starting") });
+    process.on("exit", () => { try { writeState(); } catch {} appendLog(); try { if (+fs.readFileSync(PID, "utf8") === process.pid) fs.unlinkSync(PID); } catch {} });
+    for (const file of [CONF, STATE, ALIVE, LOG, LOG + ".1", HERE, STARTED]) {
+      try { if (fs.existsSync(file)) lockDown(file); }
+      catch (e) { if (e.code !== "ENOENT") console.error("note: couldn't restrict", path.basename(file), "permissions", e.code); }
+    }
+    S = readJSON(STATE, { sent: {} }); S.sent = S.sent || {}; S.finished = S.finished || {}; S.failRepeat = S.failRepeat || {}; S.unread = S.unread || {}; S.missed = { ...newMissed(), ...S.missed };
+    const alive = readAlive(S); if (alive) S.lastAlive = alive;
     S.pausedUntil = Math.min(+S.pausedUntil || 0, Date.now() + 864e5); S.bots = S.bots || {};
     for (const st of [S, ...Object.values(S.bots)]) if (st.sending) { st.missed = mergeMissed({ ...newMissed(), ...st.sending }, { ...newMissed(), ...st.missed }); delete st.sending; }
     for (const st of Object.values(S.bots)) st.pausedUntil = Math.min(+st.pausedUntil || 0, Date.now() + 864e5);
     for (const s of Object.values(S.sent)) { delete s.parked; delete s.e; delete s.retryLater; } for (const f2 of Object.values(S.finished)) { delete f2.parked; delete f2.retryLater; }
-    S.starts = [...startsLastHour(S), Date.now()]; saveState(); // for listener.unhealthy
+    if (!ONCE) { S.starts = [...startsLastHour(S), Date.now()]; writeState(); }
   }
   syncBots();
-  if (!DRY) fs.watchFile(CONF, { interval: 2000, persistent: false }, (now, before) => { if (now.mtimeMs !== before.mtimeMs) reloadBots(); });
-  for (const s of ["SIGINT", "SIGTERM"]) process.on(s, () => process.exit(0));
+  if (!DRY) {
+    let lastMtime = 0, reloadTimer = null;
+    try { lastMtime = fs.statSync(CONF).mtimeMs; } catch {}
+    const checkReload = () => {
+      let cur = 0; try { cur = fs.statSync(CONF).mtimeMs; } catch {}
+      if (cur && cur !== lastMtime) { lastMtime = cur; reloadBots(); }
+    };
+    const scheduleReload = () => { clearTimeout(reloadTimer); reloadTimer = setTimeout(checkReload, 100).unref(); };
+    let watched = false, polling = false;
+    const startPoll = () => {
+      if (polling) return;
+      polling = true;
+      fs.watchFile(CONF, { interval: process.env.T3LISTEN_WATCH_MS ? WATCH_MS : 30000, persistent: false }, (now, before) => { if (now.mtimeMs !== before.mtimeMs) reloadBots(); });
+    };
+    try {
+      const w = fs.watch(DIR, { persistent: false }, (_, name) => {
+        if (!name || name === "listen.json") scheduleReload();
+        if (!name || isCheckIn(name)) answerCheckIns();
+      });
+      w.on("error", () => { try { w.close(); } catch {} startPoll(); });
+      watched = true;
+    } catch {}
+    if (!watched) startPoll();
+  }
+  for (const s of ["SIGINT", "SIGTERM"]) process.on(s, () => { const next = tickLastAlive(listening, S.lastAlive, heardAt); if (next) saveAlive(next); process.exit(0); });
   log(`t3listen started${DRY ? " (dry run: payloads are printed, nothing is sent)" : ""}; machine "${C.machine}", approvals ${C.approvals ? "on" : "off"}`);
   if (C.filters && C.filters.ignored.length) log(`listen.json: ${C.filters.ignored.join(", ")} ${C.filters.ignored.length > 1 ? "are not settings" : "is not a setting"} this listener knows; ignored`);
-  if (!DRY && S.starts.length > MAX_STARTS_PER_HOUR) reportUnhealthy("restarts", `it started ${S.starts.length} times in the last hour; listen.log there says why`).catch((err) => log("error:", err.message));
+  if (!DRY && !ONCE && startsLastHour(S).length > MAX_STARTS_PER_HOUR) reportUnhealthy("restarts", `it started ${startsLastHour(S).length} times in the last hour; listen.log there says why`).catch((err) => log("error:", err.message));
   if (ONCE) { const t0 = Date.now(), limit = (+(optv("--timeout")) || 600) * 1000; setInterval(() => { if (delivered > 0) process.exit(0); if (Date.now() - t0 > limit) { log("--once: nothing happened before the timeout"); process.exit(2); } }, 500); }
   const noteActivity = ONCE ? Object.assign(() => {}, { pause() {}, resume() {} }) : watchConnection(C.watchdogMs);
-  let delay = 2000, warned = "";
+  let delay = RECONNECT_MS, warned = "", silentStreak = 0;
   for (;;) {
-    const ep = endpoint();
+    const ep = endpoint({ waitOnError: true });
     if (!ep) { noteActivity.pause(); if (warned !== "nort") log("T3 Code isn't running here; waiting for it"); warned = "nort"; await sleep(30000); continue; }
+    if (ep.error) { noteActivity.pause(); const k = `rt:${ep.error.code}`; if (warned !== k) log(`${ep.error.code}: ${ep.error.message}`); warned = k; await sleep(30000); continue; }
     if (!ep.token) die("NO_TOKEN", "no `token` file next to t3listen. Ask T3 Tots to issue one first.");
     noteActivity.resume();
-    const ok = await connect(ep, noteActivity);
-    if (ok) { delay = 2000; warned = ""; }
-    else {
+    const res = await connect(ep, noteActivity);
+    if (res.ok) { delay = RECONNECT_MS; warned = ""; silentStreak = 0; }
+    else if (res.silent) {
+      silentStreak = res.recovered ? 1 : silentStreak + 1;
+      const detail = `T3 stopped answering at ${localTime(new Date(res.last).toISOString())}; the listener reconnects and catches up`;
+      try { await reportUnhealthy("t3-silent", detail); } catch (err) { log("error:", err.message); }
+      const allowExit = process.platform !== "win32" || process.env.T3LISTEN_ALLOW_WIN_EXIT === "1" || argv.some((a) => a.startsWith("--supervised-worker="));
+      if (allowExit && silentStreak >= MAX_SILENT_RECONNECTS) {
+        log(`T3_SILENT: ${silentStreak} consecutive silent connections without recovery; exiting so the service starts a fresh listener`);
+        process.exit(1);
+      }
+      delay = Math.min(delay, RECONNECT_MS);
+    } else {
+      silentStreak = 0;
       try { const r = await fetchWithTimeout(`${ep.base}/api/orchestration/threads/t3listen-auth-check`, { headers: ep.H }, fetch, 5000); if (r.status === 401 || r.status === 403) { noteActivity.pause(); if (warned !== "tok") log("TOKEN_REJECTED: the T3 Tots token expired or was revoked; ask T3 Tots to reissue it"); warned = "tok"; delay = 300000; } }
       catch { if (warned !== "down") log(`can't reach T3 at ${ep.base}; retrying`); warned = "down"; }
     }
@@ -1188,9 +1609,16 @@ async function run() {
 }
 
 // ---------- login autostart ----------
-const sh = (c, a, o = {}) => cp.execFileSync(c, a, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...o });
+function sh(c, a, o = {}) {
+  const timeout = c === "powershell.exe" ? 60000 : 15000;
+  try { return cp.execFileSync(c, a, { encoding: "utf8", timeout, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], ...o }); }
+  catch (err) {
+    if (c === "powershell.exe" && err.code === "ETIMEDOUT") die("SERVICE_TIMEOUT", `${c} timed out during listener ${cmd}. Check listener status before retrying.`);
+    throw err;
+  }
+}
 const tryRun = (c, a) => { try { return { ok: true, out: sh(c, a) }; } catch (e) { return { ok: false, out: String(e.stdout || "") + String(e.stderr || e.message) }; } };
-const SELF = path.join(DIR, "t3listen"), extra = argv.filter((a) => a === "--dry-run" || a === "--approvals");
+const SELF = path.join(DIR, "t3listen"), extra = argv.filter((a) => a === "--approvals" || a === "--allow-remote");
 const xml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const plistPath = () => path.join(HOME, "Library", "LaunchAgents", `${LABEL}.plist`), unitName = () => `${LABEL.replace(/^com\./, "").replace(/\./g, "-")}.service`;
 const unitPath = () => path.join(process.env.XDG_CONFIG_HOME || path.join(HOME, ".config"), "systemd", "user", unitName());
@@ -1217,6 +1645,7 @@ function pidIsListener(pid, platform = process.platform, exec = askOs, alive = p
   if (!r.ok) return alive(pid); // the OS couldn't be asked (no ps, PowerShell blocked): fall back to "is that pid alive", as before
   return /\bnode[\w.@-]*["']?\s.*t3listen["']?\s*(?:$|["']?(?:run\b|--))/i.test(r.out.trim()); // node running "t3listen", "t3listen run" or "t3listen --log": not an editor, and not a one-off command such as status
 }
+const winListenerFilter = (self = SELF) => `$_.CommandLine -match ${psq(`^\\s*("[^"]*"|\\S+)\\s+(--\\S+\\s+)*"?${self.replace(/[\\^$.*+?()[\]{}|#\s]/g, "\\$&")}"?\\s+"?run("|\\s|$)`)}`;
 const NODE_VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file", "--env-file-if-exists", "--conditions", "-C", "--redirect-warnings", "--cpu-prof-dir", "--heap-prof-dir", "--diagnostic-dir", "--title"]);
 const NODE_INLINE_CODE_FLAGS = new Set(["-e", "--eval", "-p", "--print"]);
 function parseWinCommandLine(cmd) {
@@ -1293,34 +1722,11 @@ function queryWinProcs(imageName) {
   const parsed = JSON.parse(raw || "[]");
   return Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
 }
-function winProcs() { // node processes running THIS t3listen (never touches other node processes)
-  try { return matchWinProcs(queryWinProcs("node.exe"), SELF, process.pid); } catch { return []; }
+function winProcs({ strict = false } = {}) { // node processes running THIS t3listen (never touches other node processes)
+  try { return matchWinProcs(queryWinProcs("node.exe"), SELF, process.pid); } catch (err) { if (strict) throw err; return []; }
 }
-function winLauncherProcs() { // wscript.exe hosts running THIS t3listen-hidden.vbs
-  try { return matchWinLaunchers(queryWinProcs("wscript.exe"), windowsLauncherPath(DIR), process.pid); } catch { return []; }
-}
-// systemd unit values: ExecStart and Environment are double-quoted with \\ and \" escaped; % is doubled (specifiers) everywhere and $ in
-// ExecStart (variable expansion). WorkingDirectory takes no quotes, so only % is escaped there. A newline can't be written safely: refuse.
-function systemdUnit(node, args, dir, env = {}) {
-  for (const v of [node, ...args, dir, ...Object.values(env)]) if (/[\r\n]/.test(v)) die("INSTALL_FAILED", "a path or T3_HOME value contains a newline");
-  if (/^\s|\s$/.test(dir)) die("INSTALL_FAILED", `systemd can't keep spaces at the start or end of WorkingDirectory: "${dir}"`);
-  const pct = (s) => String(s).replace(/%/g, "%%"), q = (s) => `"${pct(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-  return `[Unit]\nDescription=T3 Tots listener (T3 Code questions to webhook)\n\n[Service]\nExecStart=${[node, ...args].map((a) => q(a).replace(/\$/g, "$$$$")).join(" ")}\nWorkingDirectory=${pct(dir)}\nRestart=on-failure\nRestartSec=30\n${Object.entries(env).map(([k, v]) => `Environment=${q(`${k}=${v}`)}\n`).join("")}\n[Install]\nWantedBy=default.target\n`;
-}
-// Homebrew deletes node's versioned Cellar folder on every upgrade, which stopped a listener that autostart pointed there.
-// Its opt/<formula> link stays, so autostart uses that when it exists.
-function stableNode(execPath, exists = fs.existsSync) {
-  const m = /^(.*)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/.exec(execPath), link = m && `${m[1]}/opt/${m[2]}/bin/node`;
-  return link && exists(link) ? link : execPath;
-}
-const AUTOSTART_ENV = ["T3_HOME", "T3CODE_HOME", "T3_ALLOW_REMOTE"];
-const autostartEnv = () => Object.fromEntries(AUTOSTART_ENV.filter((k) => process.env[k] && (k !== "T3_ALLOW_REMOTE" || process.env[k] === "1")).map((k) => [k, process.env[k]]));
-// Login launchers on every OS run this argv. Windows Task Scheduler and the Startup shortcut have no environment
-// block, so an explicit T3_ALLOW_REMOTE=1 is saved as --allow-remote instead of being dropped at the next logon.
-function installArgs(self = SELF, extraArgs = extra, env = process.env) {
-  const args = [self, "run", "--log", ...extraArgs];
-  if (env.T3_ALLOW_REMOTE === "1" && !args.includes("--allow-remote")) args.push("--allow-remote");
-  return args;
+function winLauncherProcs({ strict = false } = {}) { // wscript.exe hosts running THIS t3listen-hidden.vbs
+  try { return matchWinLaunchers(queryWinProcs("wscript.exe"), windowsLauncherPath(DIR), process.pid); } catch (err) { if (strict) throw err; return []; }
 }
 // Keep RESTART_RESET_MS strictly longer than the default 10-minute watchdog so repeated watchdog exits back off instead of resetting to 5s.
 const RESTART_MIN_MS = 5000, RESTART_MAX_MS = 300000, RESTART_RESET_MS = 900000;
@@ -1343,7 +1749,6 @@ function supervisedWorker(args, signal) {
     const child = cp.spawn(process.execPath, [SELF, ...args, `--supervised-worker=${process.pid}`], {
       windowsHide: true, stdio: ["ignore", "inherit", "inherit", "ipc"],
     });
-    // On a spawn error, close still fires. Keep exception details out of the restart log.
     child.once("error", () => {});
     const stop = () => child.kill();
     signal.addEventListener("abort", stop, { once: true });
@@ -1351,10 +1756,9 @@ function supervisedWorker(args, signal) {
   });
 }
 async function supervise() {
+  requireNode22("run");
   const stop = new AbortController(), abort = () => stop.abort();
   for (const s of ["SIGINT", "SIGTERM"]) process.once(s, abort);
-  // Task Scheduler and the Startup shortcut invoke the wscript.exe launcher. Detect a forced
-  // stop of that host even if only wscript.exe is terminated.
   const taskParent = Number(optv("--task-parent"));
   const parentWatch = Number.isInteger(taskParent) && taskParent > 0
     ? setInterval(() => { if (!processAlive(taskParent)) abort(); }, 1000).unref() : null;
@@ -1436,10 +1840,13 @@ function windowsStopTaskScript(task) {
 }
 function stopWindowsListener({
   task = TASK,
-  stopTask = () => tryRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", windowsStopTaskScript(task)]),
-  launchers = winLauncherProcs,
-  procs = winProcs,
-  kill = (pid) => { try { process.kill(pid); } catch {} },
+  strict = false,
+  stopTask = () => strict
+    ? ps(windowsStopTaskScript(task))
+    : tryRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", windowsStopTaskScript(task)]),
+  launchers = () => winLauncherProcs({ strict }),
+  procs = () => winProcs({ strict }),
+  kill = (pid) => { try { process.kill(pid); } catch (err) { if (strict && err.code !== "ESRCH") throw err; } },
   alive = processAlive,
   waitMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
 } = {}) {
@@ -1469,20 +1876,46 @@ function windowsStartupScript(lnk, dir, systemRoot = process.env.SystemRoot || "
   const args = windowsLauncherArgs(launcher);
   return `$ErrorActionPreference='Stop'; $w=New-Object -ComObject WScript.Shell; $l=$w.CreateShortcut(${psq(lnk)}); $l.TargetPath=${psq(wscript)}; $l.Arguments=${psq(args)}; $l.WorkingDirectory=${psq(dir)}; $l.WindowStyle=1; $l.Save(); Start-Process -FilePath $l.TargetPath -ArgumentList $l.Arguments -WorkingDirectory ${psq(dir)}`;
 }
+// systemd unit values: ExecStart and Environment are double-quoted with \\ and \" escaped; % is doubled (specifiers) everywhere and $ in
+// ExecStart (variable expansion). WorkingDirectory takes no quotes, so only % is escaped there. A newline can't be written safely: refuse.
+function systemdUnit(node, args, dir, env = {}) {
+  for (const v of [node, ...args, dir, ...Object.values(env)]) if (/[\r\n]/.test(v)) die("INSTALL_FAILED", "a path or T3_HOME value contains a newline");
+  if (/^\s|\s$/.test(dir)) die("INSTALL_FAILED", `systemd can't keep spaces at the start or end of WorkingDirectory: "${dir}"`);
+  const pct = (s) => String(s).replace(/%/g, "%%"), q = (s) => `"${pct(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  return `[Unit]\nDescription=T3 Tots listener (T3 Code questions to webhook)\n\n[Service]\nExecStart=${[node, ...args].map((a) => q(a).replace(/\$/g, "$$$$")).join(" ")}\nWorkingDirectory=${pct(dir)}\nRestart=on-failure\nRestartSec=30\n${Object.entries(env).map(([k, v]) => `Environment=${q(`${k}=${v}`)}\n`).join("")}\n[Install]\nWantedBy=default.target\n`;
+}
+// Homebrew deletes node's versioned Cellar folder on every upgrade, which stopped a listener that autostart pointed there.
+// Its opt/<formula> link stays, so autostart uses that when it exists.
+function stableNode(execPath, exists = fs.existsSync) {
+  const m = /^(.*)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/.exec(execPath), link = m && `${m[1]}/opt/${m[2]}/bin/node`;
+  return link && exists(link) ? link : execPath;
+}
+const AUTOSTART_ENV = ["T3_HOME", "T3CODE_HOME", "T3_ALLOW_REMOTE"];
+const autostartEnv = () => Object.fromEntries(AUTOSTART_ENV.filter((k) => process.env[k] && (k !== "T3_ALLOW_REMOTE" || process.env[k] === "1")).map((k) => [k, process.env[k]]));
+function installArgs(self = SELF, extraArgs = extra, env = process.env) {
+  const args = [self, "run", "--log", ...extraArgs];
+  if (env.T3_ALLOW_REMOTE === "1" && !args.includes("--allow-remote")) args.push("--allow-remote");
+  return args;
+}
 function install() {
   requireNode22("install");
-  if (!fs.existsSync(CONF) && !extra.includes("--dry-run")) die("NO_LISTEN_CONFIG", `run setup first: ${listenCmd("setup")}`);
+  if (!fs.existsSync(CONF)) die("NO_LISTEN_CONFIG", `run setup first: ${listenCmd("setup")}`);
+  const existingState = readJSON(STATE, null);
+  if (existingState && Array.isArray(existingState.starts) && existingState.starts.length) {
+    existingState.starts = [];
+    try { const t = statePart(); fs.writeFileSync(t, JSON.stringify(existingState), { mode: 0o600 }); fs.renameSync(t, STATE); } catch {}
+  }
   const node = stableNode(process.execPath), args = installArgs();
   if (process.platform === "darwin") {
     const env = Object.entries(autostartEnv()).map(([k, v]) => `<key>${k}</key><string>${xml(v)}</string>`).join("");
-    const plist = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n<key>Label</key><string>${LABEL}</string>\n<key>ProgramArguments</key><array>${[node, ...args].map((a) => `<string>${xml(a)}</string>`).join("")}</array>\n<key>WorkingDirectory</key><string>${xml(DIR)}</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>ThrottleInterval</key><integer>30</integer>\n<key>ProcessType</key><string>Background</string>\n<key>StandardErrorPath</key><string>${xml(path.join(DIR, "listen.err.log"))}</string>\n${env ? `<key>EnvironmentVariables</key><dict>${env}</dict>\n` : ""}</dict></plist>\n`;
-    const dom = `gui/${process.getuid()}`; tryRun("launchctl", ["bootout", `${dom}/${LABEL}`]);
+    const plist = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n<key>Label</key><string>${xml(LABEL)}</string>\n<key>ProgramArguments</key><array>${[node, ...args].map((a) => `<string>${xml(a)}</string>`).join("")}</array>\n<key>WorkingDirectory</key><string>${xml(DIR)}</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>ThrottleInterval</key><integer>30</integer>\n<key>ProcessType</key><string>Background</string>\n<key>StandardErrorPath</key><string>${xml(path.join(DIR, "listen.err.log"))}</string>\n${env ? `<key>EnvironmentVariables</key><dict>${env}</dict>\n` : ""}</dict></plist>\n`;
     fs.mkdirSync(path.dirname(plistPath()), { recursive: true }); fs.writeFileSync(plistPath(), plist);
-    let r = tryRun("launchctl", ["bootstrap", dom, plistPath()]); if (!r.ok) { cp.spawnSync("sleep", ["1"], { windowsHide: true }); r = tryRun("launchctl", ["bootstrap", dom, plistPath()]); }
+    const dom = `gui/${process.getuid()}`; tryRun("launchctl", ["bootout", `${dom}/${LABEL}`]);
+    let r = tryRun("launchctl", ["bootstrap", dom, plistPath()]); if (!r.ok) { cp.spawnSync("sleep", ["1"]); r = tryRun("launchctl", ["bootstrap", dom, plistPath()]); }
     if (!r.ok) die("INSTALL_FAILED", r.out.trim());
     installedLine(`installed: LaunchAgent ${plistPath()} (starts at login, restarts if it crashes; log ${LOG})`);
   } else if (process.platform === "win32") {
-    stopWindowsListener();
+    stopWindowsListener({ strict: true });
     const launcher = windowsLauncherPath(DIR);
     fs.writeFileSync(launcher, windowsLauncherScript(node, args, autostartEnv()), "ascii");
     const r = tryRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
@@ -1498,7 +1931,8 @@ function install() {
   } else {
     const unit = systemdUnit(node, args, DIR, autostartEnv());
     fs.mkdirSync(path.dirname(unitPath()), { recursive: true }); fs.writeFileSync(unitPath(), unit);
-    sh("systemctl", ["--user", "daemon-reload"]); sh("systemctl", ["--user", "enable", "--now", unitName()]); tryRun("systemctl", ["--user", "restart", unitName()]);
+    sh("systemctl", ["--user", "daemon-reload"]); sh("systemctl", ["--user", "enable", unitName()]);
+    const restarted = tryRun("systemctl", ["--user", "restart", unitName()]); if (!restarted.ok) die("INSTALL_FAILED", restarted.out.trim());
     installedLine(`installed: systemd user unit ${unitPath()} (log ${LOG})`);
   }
 }
@@ -1513,7 +1947,12 @@ function uninstall() {
     const removed = [r.out.includes("task") && `task "${TASK}"`, lnk && "startup shortcut", !r.out.includes("task") && !lnk && vbs && `launcher "${WINDOWS_LAUNCHER}"`].filter(Boolean);
     console.log(removed.length ? `removed ${removed.join(" and ")}${procs.length ? `, stopped ${procs.length} listener process(es)` : ""}` : `not installed${procs.length ? `; stopped ${procs.length} listener process(es)` : ""}`);
   } else { tryRun("systemctl", ["--user", "disable", "--now", unitName()]); const had = fs.existsSync(unitPath()); if (had) fs.unlinkSync(unitPath()); tryRun("systemctl", ["--user", "daemon-reload"]); console.log(had ? `removed ${unitName()}` : "not installed"); }
-  try { fs.unlinkSync(PID); } catch {}
+  withFileLock(PID, () => {
+    try {
+      const pid = +fs.readFileSync(PID, "utf8");
+      if (!pid || !pidIsListener(pid)) fs.unlinkSync(PID);
+    } catch (e) { if (e.code !== "ENOENT") throw e; }
+  });
 }
 function serviceArgs() { // what the autostart entry runs, to tell whether it was installed with --approvals
   try {
@@ -1548,23 +1987,71 @@ function filtersLine(raw) {
   const on = ["resolved", "finished", "cancelled"].filter((k) => F[k] && (F[k].off || F[k].postWhen.length || F[k].skipWhen.length));
   return `${on.length ? `on (${on.map((k) => (F[k].off ? `${k} off` : k)).join(", ")})` : "off"}${F.ignored.length ? `; ignored: ${F.ignored.join(", ")}` : ""}`;
 }
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const TAIL_BYTES = 16384;
+function lastLines(file, count) {
+  let fd; try { fd = fs.openSync(file, "r"); } catch { return ""; }
+  try {
+    const { size } = fs.fstatSync(fd), lines = (bytes) => { const b = Buffer.alloc(bytes); return b.toString("utf8", 0, fs.readSync(fd, b, 0, bytes, size - bytes)).trim().split("\n"); };
+    const end = lines(Math.min(size, TAIL_BYTES));
+    return (end.length > count ? end : lines(size)).slice(-count).join("\n");
+  } catch { return ""; } finally { fs.closeSync(fd); }
+}
+function askForCheckIn() {
+  const file = path.join(DIR, CHECK_IN + crypto.randomUUID());
+  try { fs.writeFileSync(file, "", { mode: 0o600 }); } catch { return false; }
+  for (let i = 0; i < 30 && fs.existsSync(file); i++) pause(50);
+  const answered = !fs.existsSync(file); fs.rmSync(file, { force: true }); return answered;
+}
 function status() {
-  let inst = "not installed", running = false, pid = null;
-  if (process.platform === "darwin") { if (fs.existsSync(plistPath())) inst = "LaunchAgent"; const r = tryRun("launchctl", ["print", `gui/${process.getuid()}/${LABEL}`]); const m = r.ok && r.out.match(/\bpid = (\d+)/); if (m) { running = true; pid = +m[1]; } }
-  else if (process.platform === "win32") { const r = tryRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-ScheduledTask -TaskName ${psq(TASK)} -ErrorAction SilentlyContinue).State`]); if (r.ok && r.out.trim()) inst = `Task Scheduler (${r.out.trim()})`; else if (fs.existsSync(startupLnk())) inst = "Startup shortcut"; const ps_ = winProcs(); if (ps_.length) { running = true; pid = ps_[0]; } }
-  else { if (fs.existsSync(unitPath())) inst = "systemd user unit"; const r = tryRun("systemctl", ["--user", "show", "-p", "MainPID", "--value", unitName()]); if (r.ok && +r.out.trim() > 0) { running = true; pid = +r.out.trim(); } }
+  let inst = "not installed", running = false, pid = null, svc = "";
+  if (process.platform === "darwin") {
+    if (fs.existsSync(plistPath())) inst = "LaunchAgent";
+    const r = tryRun("launchctl", ["print", `gui/${process.getuid()}/${LABEL}`]); const m = r.ok && r.out.match(/\bpid = (\d+)/); if (m) { running = true; pid = +m[1]; }
+    svc = serviceArgs();
+  } else if (process.platform === "win32") {
+    const r = tryRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      `$t=Get-ScheduledTask -TaskName ${psq(TASK)} -ErrorAction SilentlyContinue; $ta=if($t){[string]($t.Actions.Arguments -join ' ')}else{''}; $ts=if($t){[string]$t.State}else{''}; $la=if(Test-Path ${psq(startupLnk())}){(New-Object -ComObject WScript.Shell).CreateShortcut(${psq(startupLnk())}).Arguments}else{''}; $ps=@(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Select-Object ProcessId, CommandLine); @{ts=$ts;ta=$ta;la=$la;procs=$ps} | ConvertTo-Json -Compress`]);
+    const vbs = windowsLauncherPath();
+    if (r.ok && r.out.trim()) {
+      try {
+        const w = JSON.parse(r.out.trim());
+        if (w.ts) inst = `Task Scheduler (${w.ts})`;
+        else if (fs.existsSync(startupLnk())) inst = "Startup shortcut";
+        const rows = Array.isArray(w.procs) ? w.procs : w.procs ? [w.procs] : [];
+        const pids = matchWinProcs(rows, SELF, process.pid);
+        if (pids.length) { running = true; pid = +pids[0]; }
+        svc = `${w.ta || ""} ${w.la || ""}`.trim();
+        if (svc && fs.existsSync(vbs)) svc += "\n" + fs.readFileSync(vbs, "utf8");
+      } catch {
+        if (fs.existsSync(startupLnk())) inst = "Startup shortcut";
+        svc = serviceArgs();
+      }
+    } else {
+      if (fs.existsSync(startupLnk())) inst = "Startup shortcut";
+      svc = serviceArgs();
+    }
+  } else {
+    if (fs.existsSync(unitPath())) inst = "systemd user unit";
+    const r = tryRun("systemctl", ["--user", "show", "-p", "MainPID", "--value", unitName()]); if (r.ok && +r.out.trim() > 0) { running = true; pid = +r.out.trim(); }
+    svc = serviceArgs();
+  }
   if (!running) { const p = +(fs.existsSync(PID) && fs.readFileSync(PID, "utf8")); if (p && pidIsListener(p)) { running = true; pid = p; } }
-  const st = readJSON(STATE, { sent: {} }), open = Object.values(st.sent || {}).filter((s) => !s.skipped).length;
-  const mins = Math.round((Date.now() - st.lastAlive) / 60000), starts = startsLastHour(st).length;
-  const alive = st.lastAlive ? `${localTime(new Date(st.lastAlive).toISOString())} (${mins < 1 ? "under a minute" : `${mins} min`} ago; the last message from T3)` : "never";
-  let tail = ""; try { tail = fs.readFileSync(LOG, "utf8").trim().split("\n").slice(-3).join("\n"); } catch {}
-  console.log(`autostart: ${inst}\nrunning: ${running ? `yes (pid ${pid})` : "no"}\nlast alive: ${alive}\nstarts in the last hour: ${starts}\nconfig: ${fs.existsSync(CONF) ? "listen.json present" : "no listen.json yet"}\napprovals: ${approvalsLine(readJSON(CONF, {}).approvals === true, /--approvals\b/.test(serviceArgs()))}\nfilters: ${filtersLine((readJSON(CONF, {}) || {}).filters)}\nlistener settings: ${settingsLine(readJSON(CONF, {}) || {})}\nbots:\n${botLines(readJSON(CONF, {}) || {}).map((l) => "  " + l).join("\n")}\nopen questions sent: ${open}${tail ? `\nlast log lines:\n${tail}` : ""}`);
+  const saved = running && !askForCheckIn();
+  const st = readJSON(STATE, { sent: {} }), conf = readJSON(CONF, {}) || {}, open = Object.values(st.sent || {}).filter((s) => !s.skipped).length;
+  const aliveMs = readAlive(st), hasAlive = aliveMs > 0;
+  const mins = hasAlive ? Math.round((Date.now() - aliveMs) / 60000) : 0;
+  const starts = startsLastHour(st).length;
+  const alive = hasAlive ? `${localTime(new Date(aliveMs).toISOString())} (${mins < 1 ? "under a minute" : `${mins} min`} ago; ${saved ? "last saved time, up to an hour old: the listener didn't answer" : "the last message from T3"})` : "never";
+  const tail = lastLines(LOG, 3);
+  const remoteLine = /--allow-remote\b/.test(svc) ? "\nremote host: allowed (installed with --allow-remote)" : "";
+  console.log(`autostart: ${inst}\nrunning: ${running ? `yes (pid ${pid})` : "no"}\nlast alive: ${alive}\nstarts in the last hour: ${starts}\nconfig: ${fs.existsSync(CONF) ? "listen.json present" : "no listen.json yet"}\napprovals: ${approvalsLine(conf.approvals === true, /--approvals\b/.test(svc))}${remoteLine}\nfilters: ${filtersLine(conf.filters)}\nlistener settings: ${settingsLine(conf)}\nbots:\n${botLines(conf).map((l) => "  " + l).join("\n")}${refusedLines(st)}\nopen questions sent: ${open}${tail ? `\nlast log lines:\n${tail}` : ""}`);
 }
 // ---------- bots and subscriptions (edits listen.json; a running listener picks the change up within a minute) ----------
 const optAll = (f) => argv.flatMap((a, i) => (a === f && argv[i + 1] !== undefined ? [argv[i + 1]] : a.startsWith(f + "=") ? [a.slice(f.length + 1)] : []));
 async function t3Projects() { // -> [{ id, title }] from the running T3, or null when it can't be asked
   const ep = endpoint(); if (!ep || !ep.token) return null;
-  try { const r = await fetchWithTimeout(`${ep.base}/api/orchestration/shell`, { headers: ep.H }, fetch, 8000); if (!r.ok) return null; return ((await r.json()).projects || []).map((x) => ({ id: x.id, title: x.title })); } catch { return null; }
+  try { const r = await fetch(`${ep.base}/api/orchestration/shell`, { headers: ep.H, signal: AbortSignal.timeout(8000) }); if (!r.ok) return null; return ((await r.json()).projects || []).map((x) => ({ id: x.id, title: x.title })); } catch { return null; }
 }
 function projectRef(q, projects) { // a project named by title or id -> { id, title }; the id is what is matched, so a rename changes nothing
   if (!projects) die("T3_NOT_REACHABLE", "T3 Code must be running here to look a project up; start it and try again");
@@ -1575,52 +2062,74 @@ function projectRef(q, projects) { // a project named by title or id -> { id, ti
   return hits[0];
 }
 async function ruleFromArgs() {
-  const names = optAll("--project"), ev = optv("--events"), rule = {};
+  const names = optAll("--project"), ev = optv("--events"), th = optv("--threads"), rule = {};
   if (!ev && argv.some((a) => a === "--events" || a.startsWith("--events="))) die("USAGE", `--events takes ${EVENT_GROUPS.join(", ")}`);
+  if ((th !== undefined || argv.some((a) => a === "--threads" || a.startsWith("--threads="))) && !THREAD_KINDS.includes(th)) die("USAGE", "--threads takes tots (threads T3 Tots started, and their sub-tasks) or others (every other thread)");
+  if (th) rule.threads = th;
   if (names.length) { const all = await t3Projects(); rule.projects = names.map((n) => projectRef(n, all)); }
   if (ev) { rule.events = ev.split(",").map((x) => x.trim()).filter(Boolean); const bad = rule.events.find((x) => !EVENT_GROUPS.includes(x)); if (bad || !rule.events.length) die("USAGE", `--events takes ${EVENT_GROUPS.join(", ")}`); }
   return rule;
 }
-const ruleKey = (r) => JSON.stringify([(r.projects || []).map((x) => (x && typeof x === "object" ? x.id : x)).sort(), [...(r.events || [])].sort()]);
-const ruleText = (r) => `${r.events ? r.events.join(", ") : "every event"} from ${r.projects ? r.projects.map((x) => (x && typeof x === "object" ? clean(x.title || x.id) : x)).join(", ") : "every project"}`;
+const ruleKey = (r) => JSON.stringify([(r.projects || []).map((x) => (x && typeof x === "object" ? x.id : x)).sort(), [...(r.events || [])].sort(), r.threads || null]);
+const THREADS_TEXT = { tots: " in threads T3 Tots started", others: " in threads T3 Tots didn't start" };
+const ruleText = (r) => `${r.events ? r.events.join(", ") : "every event"} from ${r.projects ? r.projects.map((x) => (x && typeof x === "object" ? clean(x.title || x.id) : x)).join(", ") : "every project"}${THREADS_TEXT[r.threads] || ""}`;
 function botText(name, b) {
   const only = [].concat(b.only || []), skip = [].concat(b.skip || []);
   return `${name}: gets ${only.length ? only.map(ruleText).join("; and ") : "everything"}${skip.length ? `; not ${skip.map(ruleText).join("; nor ")}` : ""}`;
 }
+const refusedLines = (st) => [["main", st], ...Object.entries(st.bots || {})].filter(([, b]) => b.refused).map(([name, { refused, pausedUntil }]) =>
+  `\nwebhook refused: ${name} answers HTTP ${refused.status} since ${localTime(new Date(refused.since).toISOString())}; next try ${localTime(new Date(pausedUntil || Date.now()).toISOString())}. Its URL or key needs fixing`).join("");
 const botLines = (c) => [botText("main", c.main || {}), ...Object.entries(c.bots || {}).map(([n, b]) => botText(n, b))];
 function saveBots(c) { try { compileRouting(c); } catch (err) { die("BAD_LISTEN_CONFIG", err.message); } saveConf(c); console.log(botLines(c).join("\n"));
   if (!c.approvals && [c.main || {}, ...Object.values(c.bots || {})].some((b) => [].concat(b.only || []).some((r) => (r.events || []).includes("approvals")))) console.log('Note: approvals are sent only when they are turned on ("approvals": true in listen.json, or install --approvals).'); console.log("A running listener picks this up within a few seconds."); }
 const confOrDie = () => { const c = readJSON(CONF, null); if (!c) die("NO_LISTEN_CONFIG", `run setup first: ${listenCmd("setup")}`); return c; };
 async function botsCmd() { console.log(botLines(confOrDie()).join("\n")); }
-async function botCmd() { // bot add <name> [--project p]... [--events a,b] (URL and key on stdin) | bot remove <name>
-  const sub = argv[1], name = argv[2], c = confOrDie(); c.bots = c.bots || {};
-  if (!["add", "remove"].includes(sub) || !name) die("USAGE", "t3listen bot add <name> [--project p]... [--events a,b] | bot remove <name>");
-  if (sub === "remove") { if (!c.bots[name]) die("NOT_FOUND", `no bot called "${clean(name)}"`); delete c.bots[name]; return saveBots(c); }
+async function botCmd() {
+  const sub = argv[1], name = argv[2];
+  if (!["add", "remove"].includes(sub) || !name) die("USAGE", "t3listen bot add <name> [--project p]... [--events a,b] [--threads tots|others] | bot remove <name>");
+  if (sub === "remove") return editConfig(() => {
+    const c = confOrDie();
+    if (!c.bots?.[name]) die("NOT_FOUND", 'no bot called "' + clean(name) + '"');
+    delete c.bots[name];
+    saveBots(c);
+  });
   if (!BOT_NAME.test(name) || name.toLowerCase() === "main") die("USAGE", `"${clean(name)}" is not a usable bot name (letters, digits, - and _; "main" is the main bot)`);
-  const rule = await ruleFromArgs(), had = c.bots[name], ruled = Object.keys(rule).length > 0;
-  if (had && !flag("--replace")) die("EXISTS", `a bot called "${name}" is already there. Change what it gets with subscribe / unsubscribe, or pass --replace to give it a new webhook`);
-  if (!had && !ruled && !flag("--everything")) die("USAGE", `say what "${name}" gets: --project <p> and/or --events ${EVENT_GROUPS.join(",")} (or --everything for a second copy of every event)`);
+  const rule = await ruleFromArgs(), ruled = Object.keys(rule).length > 0;
+  const validate = (had) => {
+    if (had && !flag("--replace")) die("EXISTS", `a bot called "${name}" is already there. Change what it gets with subscribe / unsubscribe, or pass --replace to give it a new webhook`);
+    if (!had && !ruled && !flag("--everything")) die("USAGE", `say what "${name}" gets: --project <p>, --events ${EVENT_GROUPS.join(",")} and/or --threads tots|others (or --everything for a second copy of every event)`);
+  };
+  validate(confOrDie().bots?.[name]);
   const hook = await readHook(`T3 Tots bot "${name}"`);
-  c.bots[name] = { ...hook, only: ruled ? [rule] : (had && had.only) || [], skip: (had && had.skip) || [] };
-  saveBots(c);
+  return editConfig(() => {
+    const c = confOrDie();
+    c.bots ||= {};
+    const had = c.bots[name];
+    validate(had);
+    c.bots[name] = { ...hook, only: ruled ? [rule] : (had && had.only) || [], skip: (had && had.skip) || [] };
+    saveBots(c);
+  });
 }
-async function subscribeCmd(un) { // subscribe|unsubscribe <bot|main> [--project p]... [--events a,b]
-  const name = argv[1], c = confOrDie(), rule = await ruleFromArgs();
-  if (!name || !Object.keys(rule).length) die("USAGE", `t3listen ${un ? "unsubscribe" : "subscribe"} <bot|main> [--project p]... [--events ${EVENT_GROUPS.join(",")}]`);
-  const b = name === "main" ? (c.main = c.main || {}) : (c.bots || {})[name]; if (!b) die("NOT_FOUND", `no bot called "${clean(name)}"`);
-  const only = (b.only = [].concat(b.only || [])), skip = (b.skip = [].concat(b.skip || [])), same = (r) => ruleKey(r) === ruleKey(rule);
-  if (un) {
-    const i = only.findIndex(same);
-    if (i < 0) { if (!skip.some(same)) skip.push(rule); }
-    else if (only.length === 1 && name !== "main") die("LAST_SUBSCRIPTION", `that is all "${name}" gets; without it the bot would get everything. Remove the bot instead: t3listen bot remove ${name}`);
-    else only.splice(i, 1);
-  } else {
-    const i = skip.findIndex(same);
-    if (i >= 0) skip.splice(i, 1);
-    else if (!only.length) die("ALREADY_SUBSCRIBED", skip.length ? `"${name}" has no unsubscribe that matches exactly. It leaves out: ${skip.map(ruleText).join("; ")}. Repeat one of those with the same --project and --events to undo it` : `"${name}" already gets everything`);
-    else if (!only.some(same)) only.push(rule);
-  }
-  saveBots(c);
+async function subscribeCmd(un) {
+  const name = argv[1], rule = await ruleFromArgs();
+  if (!name || !Object.keys(rule).length) die("USAGE", `t3listen ${un ? "unsubscribe" : "subscribe"} <bot|main> [--project p]... [--events ${EVENT_GROUPS.join(",")}] [--threads tots|others]`);
+  return editConfig(() => {
+    const c = confOrDie();
+    const b = name === "main" ? (c.main = c.main || {}) : (c.bots || {})[name]; if (!b) die("NOT_FOUND", `no bot called "${clean(name)}"`);
+    const only = (b.only = [].concat(b.only || [])), skip = (b.skip = [].concat(b.skip || [])), same = (r) => ruleKey(r) === ruleKey(rule);
+    if (un) {
+      const i = only.findIndex(same);
+      if (i < 0) { if (!skip.some(same)) skip.push(rule); }
+      else if (only.length === 1 && name !== "main") die("LAST_SUBSCRIPTION", `that is all "${name}" gets; without it the bot would get everything. Remove the bot instead: t3listen bot remove ${name}`);
+      else only.splice(i, 1);
+    } else {
+      const i = skip.findIndex(same);
+      if (i >= 0) skip.splice(i, 1);
+      else if (!only.length) die("ALREADY_SUBSCRIBED", skip.length ? `"${name}" has no unsubscribe that matches exactly. It leaves out: ${skip.map(ruleText).join("; ")}. Repeat one of those with the same --project, --events and --threads to undo it` : `"${name}" already gets everything`);
+      else if (!only.some(same)) only.push(rule);
+    }
+    saveBots(c);
+  });
 }
 async function test() {
   C = loadConfig(); const bot = optv("--bot"), hook = bot && bot !== "main" ? C.routing.bots[bot] : C;
@@ -1635,8 +2144,9 @@ async function test() {
 async function previewFinish() { // print the run-end event the listener would send for a thread's latest ended run; posts nothing, saves nothing
   C = loadConfig(); const q = optv("--thread"); if (!q) die("USAGE", "preview-finish --thread <thread id or title>");
   const ep = endpoint(); if (!ep) die("NO_T3", "T3 Code isn't running here");
-  let sh = {}; try { const r = await fetchWithTimeout(`${ep.base}/api/orchestration/shell`, { headers: ep.H }); sh = r.ok ? await r.json() : {}; } catch {}
+  let sh = {}; try { const r = await fetch(`${ep.base}/api/orchestration/shell`, { headers: ep.H, signal: AbortSignal.timeout(15000) }); sh = r.ok ? await r.json() : {}; } catch {}
   for (const pr of sh.projects || []) meta.projects.set(pr.id, pr.title); // so the preview names the project
+  for (const t of sh.threads || []) noteThread(t);
   // live + archived (tools/thread-match.js, same as t3ctl). NOT_FOUND on an id-like query still asks T3 directly.
   // A failed archived-list read is included in that NOT_FOUND, same wording as t3ctl.
   const listed = [...(sh.threads || []), ...(sh.archivedThreads || [])];
@@ -1666,14 +2176,17 @@ async function previewFinish() { // print the run-end event the listener would s
   console.log("PREVIEW payload (not sent) " + JSON.stringify(e, null, 1));
 }
 
+const DRY_UNSUPPORTED = new Set(["setup", "install", "uninstall", "bot", "subscribe", "unsubscribe"]);
 const USAGE = `t3listen [run] [--dry-run] [--once [--timeout s]] [--approvals] [--log] [--verbose] [--allow-remote]   follow T3 and POST question events to the webhook
 t3listen setup [--machine name]   read the webhook URL (line 1) and 'Name: value' header lines from stdin into listen.json (private)
 t3listen test [--dry-run] [--bot name]   send one test event to the main bot's webhook, or to one bot's
 t3listen bots                     list the bots and what each gets
-t3listen bot add <name> [--project p]... [--events a,b] [--everything] [--replace] | bot remove <name>   add a bot (its webhook URL and key are read from stdin, like setup) or remove one
-t3listen subscribe|unsubscribe <bot|main> [--project p]... [--events a,b]   change what a bot gets; events: questions, approvals, finished, cancelled, failed
+t3listen bot add <name> [--project p]... [--events a,b] [--threads tots|others] [--everything] [--replace] | bot remove <name>   add a bot (its webhook URL and key are read from stdin, like setup) or remove one
+t3listen subscribe|unsubscribe <bot|main> [--project p]... [--events a,b] [--threads tots|others]   change what a bot gets; events: questions, approvals, finished, cancelled, failed; threads: tots (T3 Tots started them) or others
 t3listen preview-finish --thread id|title   print the run-end event for a thread's latest ended run (sends nothing)
-t3listen install [--approvals] | uninstall | status   start at login (macOS LaunchAgent, Windows logon task, Linux systemd --user). T3_ALLOW_REMOTE=1 at install time is saved as --allow-remote`;
-const HANDLERS = { run: flag("--supervise") ? supervise : run, setup, test, bots: botsCmd, bot: botCmd, subscribe: () => subscribeCmd(false), unsubscribe: () => subscribeCmd(true), "preview-finish": previewFinish, install: async () => install(), uninstall: async () => uninstall(), status: async () => status() };
-if (require.main !== module) module.exports = { superviseLoop, RESTART_RESET_MS, watchConnection, nodeVersionError, listenCmd, NODE22_CMDS, parseWinCommandLine, normWinPath, matchWinProcs, matchWinLaunchers, windowsStopTaskScript, stopWindowsListener, windowsLauncherPath, windowsLauncherScript, windowsStartupScript, windowsTaskScript, watchdogTimeout, fetchWithTimeout, skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, readPresenceAsync, WIN_PRESENCE, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, staleClosing, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, dedupRequests, openRequests, pendingRequestId, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost };
-else (async () => { if (NODE22_CMDS.has(cmd)) requireNode22(cmd); return (HANDLERS[cmd] || (async () => console.log(USAGE)))(); })().catch((e) => { console.error("error:", e.message); process.exit(1); });
+t3listen install [--approvals] [--allow-remote] | uninstall | status   start at login (macOS LaunchAgent, Windows logon task, Linux systemd --user). T3_ALLOW_REMOTE=1 at install time is saved as --allow-remote`;
+if (require.main !== module) module.exports = { superviseLoop, RESTART_RESET_MS, watchConnection, windowsLauncherPath, windowsLauncherScript, windowsStartupScript, windowsTaskScript, windowsStopTaskScript, stopWindowsListener, parseWinCommandLine, matchWinProcs, matchWinLaunchers, watchdogTimeout, fetchWithTimeout, nodeVersionError, listenCmd, winListenerFilter, skillsNote, afterTimeouts, MAX_TIMEOUTS, pidIsListener, mergeMissed, compileRouting, routeNames, eventGroup, EVENT_GROUPS, botText, stableNode, runEndBudget, RUN_ENDS_PER_MINUTE, cachedPresence, PRESENCE_CACHE_MS, rateLimitPause, RATE_LIMIT_PAUSE_MS, staleRunEnd, RUN_END_KEEP_MS, newMissed, noteMissed, missedEvent, CATCH_UP_MINUTES, readPresence, presentInT3, PRESENT_IDLE_SECONDS, presenceSettings, post, staleClosing, settleDelivery, keepForRetry, refillFromState, MAX_RETRY_QUEUE, pickThread, idLike, systemdUnit, localTime, approvalsLine, staleMinutes, RED, clean, cleanEvent, summary, requestInfo, endedAt, tickLastAlive, catchUpThreads, afterSnapshotListen, usageLimitFields, shellReadyToArm, canArmResume, compileFilters, filterSkip, filterDecision, filtersLine, catchUpSince, reliability, settingsLine, failureKey, repeatCheck, waveDelay, batchEvent, autostartEnv, installArgs, canonicalHost, startsLastHour, loadStarted, pruneThreadMaps, keepWithLineage };
+else {
+  if (DRY && DRY_UNSUPPORTED.has(cmd)) die("DRY_RUN_UNSUPPORTED", `${cmd} changes this computer; remove --dry-run to apply`);
+  ({ run: flag("--supervise") ? supervise : run, setup, test, bots: botsCmd, bot: botCmd, subscribe: () => subscribeCmd(false), unsubscribe: () => subscribeCmd(true), "preview-finish": previewFinish, install: async () => install(), uninstall: async () => uninstall(), status: async () => status() }[cmd] || (async () => console.log(USAGE)))().catch((e) => { console.error("error:", e.message); process.exit(1); });
+}

@@ -10,21 +10,28 @@ Non-Grok agents follow this file to install and verify. For Grok Bot only steps,
 - Files are stored byte-exact (`.gitattributes`: `* -text`). The `.cmd` wrappers have CRLF line endings on purpose.
 
 ## Tools
-Tools folder: `~/t3-tots` (Windows `%USERPROFILE%\t3-tots`) unless the user picked another one. It is flat: copy each `manifest.json` entry with `"kind": "tool"` whose `targets` include the computer's OS from its repo `path` to `<tools folder>/<dest>`. For example `tools/t3ctl` goes to `t3ctl`, `tools/windows/t3ctl.cmd` to `t3ctl.cmd`, `tools/cleanup/scan.py` to `cleanup/scan.py`.
+Tools folder: `~/t3-tots` (Windows `%USERPROFILE%\t3-tots`) unless the user picked another one. After the user's yes, run this from the unpacked release:
+
+```sh
+python3 tools/t3node.py t3ctl computer update --tools "<tools folder>"
+```
+
+(Or `node tools/t3ctl computer update --tools "<tools folder>"` when Node 22+ is on PATH.) It fills a missing or empty folder, checks every SHA-256 before and after writing, and ends with `VERIFIED <tag>`. It refuses a folder with other files in it. The folder is flat:
 
 | Target | Installed files |
 |---|---|
-| macOS | `t3q.py`, `t3node.py`, `t3ctl`, `t3listen`, `thread-match.js`, `redact.js`, `private-file.js`, `export.js`, `survey.js`, `cleanup/scan.py`, `t3ui`, `ui-dump.applescript`, `ui-menuitem.applescript`, `ui-model.applescript`, `ui-press.applescript`, `ui-type.applescript` |
-| Linux | `t3q.py`, `t3node.py`, `t3ctl`, `t3listen`, `thread-match.js`, `redact.js`, `private-file.js`, `export.js`, `survey.js`, `cleanup/scan.py` |
-| Windows | `t3q.py`, `t3node.py`, `t3ctl`, `t3ctl.cmd`, `t3listen`, `t3listen.cmd`, `thread-match.js`, `redact.js`, `private-file.js`, `export.js`, `survey.js`, `cleanup/scan.py` |
+| macOS | `t3q.py`, `t3node.py`, `t3ctl`, `t3listen`, `thread-match.js`, `export.js`, `survey.js`, `cleanup/scan.py`, `cleanup/make_report.py`, `report/report.py`, `t3ui`, `ui-dump.applescript`, `ui-menuitem.applescript`, `ui-model.applescript`, `ui-press.applescript`, `ui-type.applescript` |
+| Linux | `t3q.py`, `t3node.py`, `t3ctl`, `t3listen`, `thread-match.js`, `export.js`, `survey.js`, `cleanup/scan.py`, `cleanup/make_report.py`, `report/report.py` |
+| Windows | `t3q.py`, `t3node.py`, `t3ctl`, `t3ctl.cmd`, `t3listen`, `t3listen.cmd`, `thread-match.js`, `export.js`, `survey.js`, `cleanup/scan.py`, `cleanup/make_report.py`, `report/report.py` |
 
-Then run `chmod +x t3ctl t3listen` on macOS and Linux (on macOS also `chmod +x t3ui`), and put the release's `manifest.json` and the tag (in `VERSION`) in the tools folder. Never touch the `token`, `listen.json` or other data files already there.
-
-Hash each installed file and compare with its manifest `sha256`: macOS `shasum -a 256 <file>`, Linux `sha256sum <file>`, Windows `(Get-FileHash -Algorithm SHA256 <file>).Hash.ToLower()`. Then, from the tools folder (replace `python3` with `py -3` or the saved `python` command on Windows):
+Then, from the tools folder (replace `python3` with `py -3` or the saved `python` command on Windows):
 - `python3 t3node.py --configure [absolute path to Node 22+]` records the local Node selection in `node-path`. Omit the path to reuse a valid saved executable or discover Node on PATH.
 - `python3 t3q.py health` (Windows `py -3 t3q.py health`) prints the T3 server state, or `NO_T3_DATA`.
-- `python3 t3node.py t3ctl` with no arguments prints usage; `python3 t3node.py t3ctl projects` needs the token.
+- `python3 t3node.py t3ctl` with no arguments prints usage (`--version` prints the installed version); `python3 t3node.py t3ctl projects` needs the token.
 - `python3 t3node.py t3listen --dry-run --once --timeout 5` connects and prints any open questions (exit 2 = none). Don't run `t3listen install` unless the user asked for phone answers and `listen.json` exists.
+
+## Token
+Optional. It gives write access to T3, so issue it only after the user's yes to the token itself. T3 Code must have run once on this computer. From the tools folder run the command for this OS in t3-reference "Token commands" (`skills/t3-reference/SKILL.md`). It writes the token straight to the `token` file; never print it. Check it only with `python3 t3node.py t3ctl projects`. Record the issue date, the 90-day expiry and how to revoke it (`t3 auth session list`, then `t3 auth session revoke <id>`) in the tools folder's `README.md`.
 
 ## Skills
 From the repo checkout or unpacked release: `python3 tools/t3node.py t3ctl skills install --to <the agent's skills folder> --dry-run`, then without `--dry-run` after the user's yes (folders per agent are in the README). It checks every file against `manifest.json`, installs only missing or changed skills, and keeps skills the user edited unless `--force`.
@@ -33,4 +40,4 @@ From the repo checkout or unpacked release: `python3 tools/t3node.py t3ctl skill
 The scripts print status words instead of stack traces. What each means and the next step: `skills/t3-tots-rules/SKILL.md`, "Status words".
 
 ## Updating
-Check the latest release of this fork (`gh release view -R zijun1992/t3-Aide`). If its tag is newer than the installed `VERSION`, show the user the release notes and which files changed (compare the two `manifest.json` files), and update only after their yes: tools as above, then `t3ctl skills install` again. If `t3listen` runs on that computer (`python3 t3node.py t3listen status`), run `python3 t3node.py t3listen install` again so it restarts on the new version. Add `--approvals` only if `python3 t3node.py t3listen status` said "installed with --approvals" before the update; `listen.json` is kept. The listener also sends approvals when `listen.json` has `"approvals": true`, and reinstalling doesn't change that.
+Check the latest release of this fork with `gh release view -R zijun1992/t3-Aide`. Follow "Checking a computer" in t3-install-tools on every accessible T3 computer even when VERSION already matches. From the verified release root run `python3 tools/t3node.py t3ctl computer check --tools "<tools folder>"`. Show the release notes, differences, local edits and offline computers. Only after approval run `python3 tools/t3node.py t3ctl computer update --tools "<tools folder>"` where needed, then check again. Keep edits and report exceptions. Record running listener settings before changing tools, reinstall any running listener with its previous `--approvals` and `--allow-remote` settings and confirm it restarted. Keep unfinished computers pending for the next check.

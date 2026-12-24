@@ -40,3 +40,17 @@ test("lookupThread: a thread in both the shell list and T3's archived list is on
   const arch = { id: "arch-1", title: "Old archived thread", updatedAt: "2026-09-01" };
   assert.equal((await tm.lookupThread("archived", [live, arch], async () => [{ ...arch }])).id, "arch-1");
 });
+
+test("lookupThread: duplicate ids inside the archived list itself are one match, not AMBIGUOUS", async () => {
+  const arch = { id: "arch-9", title: "Twice archived", updatedAt: "2026-09-01" };
+  assert.equal((await tm.lookupThread("archived", [live], async () => [{ ...arch }, { ...arch }])).id, "arch-9");
+});
+
+test("homeRedactor: redacts slash variants and punctuation-followed paths without touching sibling users", () => {
+  const win = tm.homeRedactor("C:\\Acct\\me");
+  assert.equal(win("at C:\\Acct\\me. PS C:\\Acct\\me> dir C:/Acct/me/a C:\\Acct\\me! C:\\Acct\\me|x"), "at ~. PS ~> dir ~/a ~! ~|x");
+  assert.equal(win("C:\\Acct\\mentor\\proj"), "C:\\Acct\\mentor\\proj");
+  const nix = tm.homeRedactor("/srv/acct/me");
+  assert.equal(nix("in /srv/acct/me. and /srv/acct/me/app not /srv/acct/mentor/app"), "in ~. and ~/app not /srv/acct/mentor/app");
+  assert.equal(nix(null), ""); assert.equal(nix(undefined), "");
+});

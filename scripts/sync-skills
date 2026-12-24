@@ -20,7 +20,12 @@ scan_private = importlib.util.module_from_spec(spec); spec.loader.exec_module(sc
 
 def arg(name, default=None):
     a = sys.argv[1:]
-    return a[a.index(name) + 1] if name in a and a.index(name) + 1 < len(a) else default
+    if name not in a:
+        return default
+    i = a.index(name)
+    if i + 1 >= len(a) or a[i + 1].startswith("-"):
+        return default
+    return a[i + 1]
 
 
 def live_files(folder):
@@ -44,7 +49,7 @@ def frontmatter_problem(slug, text):
     desc = re.search(r"^description:\s*(.*?)(?=^\S|\Z)", m.group(1), re.M | re.S)
     if not desc or not desc.group(1).strip():
         return "frontmatter needs a description"
-    if not re.search(r"\b(when|before|use\s+(?:only\s+|it\s+)?(?:for|on|when))\b", desc.group(1), re.I):
+    if not re.search(r"\b(when|before|use\s+(?:only\s+|it\s+)?(?:for|on|when)|only\s+for)\b", desc.group(1), re.I):
         return "description must say when to use the skill (for example \"Use for ...\" or \"... when ...\")"
     return None
 
@@ -99,15 +104,17 @@ def sync(src, live, stage, dry, prune):
     if dry:
         print(f"dry run: {len(changed)} of {len(names)} skills would change")
         return 0
-    old = pathlib.Path(tempfile.mkdtemp(prefix="t3tots-sync-old-"))
+    old = None
     DEST.mkdir(exist_ok=True)
     for n in changed + (extra if prune else []):
         if (DEST / n).exists():
+            if old is None:
+                old = pathlib.Path(tempfile.mkdtemp(prefix="t3tots-sync-old-"))
             shutil.move(str(DEST / n), str(old / n))
         if n in changed:
             shutil.copytree(stage / n, DEST / n)
     r = subprocess.run([sys.executable, str(ROOT / "scripts" / "make-manifest.py")])
-    print(f"synced {len(names)} skills, {len(changed)} changed" + (f"; old copies in {old}" if any(old.iterdir()) else ""))
+    print(f"synced {len(names)} skills, {len(changed)} changed" + (f"; old copies in {old}" if old is not None else ""))
     return r.returncode
 
 

@@ -14,6 +14,7 @@ case "$1" in
     ks "$2"; sleep 0.6; ret; sleep 1.5
     osascript "$D/ui-model.applescript"; sleep 1; ks "$3"; sleep 0.6; ret; sleep 1
     eff=$(osascript "$D/ui-dump.applescript" | awk -F' \\| ' '$1=="AXPopUpButton" && $3 ~ /^6[0-9][0-9],/ {print $2; exit}')
+    [[ -n "$eff" ]] || { echo "no effort popup found in the new-thread draft, aborting"; exit 1; }
     osascript "$D/ui-press.applescript" AXPopUpButton "$eff"; sleep 0.8
     osascript "$D/ui-menuitem.applescript" "$4"; sleep 0.8
     osascript "$D/ui-dump.applescript" | grep -q 'AXStaticText | New thread' || { echo "not on a new-thread draft, aborting"; exit 1; }

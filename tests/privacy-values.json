@@ -1,0 +1,22 @@
+[
+  ["api_key=",300,""],
+  ["password=abc,",12,""],
+  ["DB_PASSWORD=pq\\",14,""],
+  ["api_key=foo'",20,""],
+  ["token=abcd,",10,""],
+  ["token=1234,",10,""],
+  ["token=1234,\"",10,""],
+  ["accessToken=\"",9000,"\""],
+  ["client_secret='",20000,""],
+  ["password=\"",12,"\\"],
+  ["Authorization: Bot ",715,""],
+  ["Authorization: ApiKey ",20,""],
+  ["Bearer ",600,""],
+  ["eyJaaaaaaaaaaaaaaaaaaaaaaaaa.",5000,""],
+  ["secretAccessKey: ",31,""],
+  ["DB_PASSWORD=",40,""],
+  ["AWS_SECRET_ACCESS_KEY=",35,""],
+  ["-----BEGIN RSA PRIVATE\u0020KEY-----\r\n",30,"\r\n-----END RSA PRIVATE KEY-----"],
+  ["-----BEGIN PRIVATE\u0020KEY-----\n",45,""],
+  ["-----BEGIN PGP PRIVATE KEY BLOCK-----\n",20,"\n-----END PGP PRIVATE KEY BLOCK-----"]
+]

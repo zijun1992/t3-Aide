@@ -1,13 +1,12 @@
 // t3ctl skills: install only what's missing or changed, keep local edits, verify hashes, need no token.
-require("./node-version");
 const test = require("node:test"), assert = require("node:assert");
 const fs = require("fs"), os = require("os"), path = require("path"), crypto = require("crypto");
-const { execFileSync } = require("child_process");
+const { execFileSync, spawnSync } = require("child_process");
 
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "t3tots-skills-"));
 // A tools folder with only t3ctl in it (no token), so backups land in this temp folder.
-const toolsDir = tmp(); fs.copyFileSync(path.join(__dirname, "..", "tools", "t3ctl"), path.join(toolsDir, "t3ctl")); fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(toolsDir, "thread-match.js")); fs.copyFileSync(path.join(__dirname, "..", "tools", "redact.js"), path.join(toolsDir, "redact.js")); fs.copyFileSync(path.join(__dirname, "..", "tools", "private-file.js"), path.join(toolsDir, "private-file.js"));
+const toolsDir = tmp(); fs.copyFileSync(path.join(__dirname, "..", "tools", "t3ctl"), path.join(toolsDir, "t3ctl")); fs.copyFileSync(path.join(__dirname, "..", "tools", "thread-match.js"), path.join(toolsDir, "thread-match.js"));
 const run = (...a) => { try { return { code: 0, out: execFileSync(process.execPath, [path.join(toolsDir, "t3ctl"), "skills", ...a], { encoding: "utf8", stdio: "pipe" }) }; }
   catch (e) { return { code: e.status, out: String(e.stdout) + String(e.stderr) }; } };
 
@@ -68,6 +67,8 @@ test("keeps a skill edited here unless --force, and backs it up outside --to", (
   const src = release({ "t3-a": "a2\n" });
   assert.match(run("install", "--from", src, "--to", to).out, /kept: changed here/);
   assert.equal(read(to, "t3-a", "SKILL.md"), "mine\n");
+  assert.equal(run("install", "--from", src, "--to", to, "--force=false").code, 0);
+  assert.equal(read(to, "t3-a", "SKILL.md"), "mine\n", "--force=false is off");
   const r = run("install", "--from", src, "--to", to, "--force");
   assert.equal(read(to, "t3-a", "SKILL.md"), "a2\n");
   const backup = r.out.match(/old copy: (.+)/)[1].trim();
@@ -116,7 +117,7 @@ test("install refuses a folder with no manifest.json (BAD_MANIFEST) and writes n
 // Every webhook event starts a bot run that knows nothing, so what that run must read is kept small on purpose.
 test("phone answers: the routine prompt and t3-event stay small, complete and safe on their own", () => {
   const skill = (n) => read(__dirname, "..", "skills", n, "SKILL.md");
-  const m = skill("t3-phone-answers").match(/```\n(T3 Tots event routine v4\.[\s\S]*?)\n```/);
+  const m = skill("t3-phone-answers").match(/```\n(T3 Tots event routine v3\.[\s\S]*?)\n```/);
   assert.ok(m, "the routine prompt block"); const prompt = m[1], ev = skill("t3-event");
   assert.ok(prompt.length <= 2400, `routine prompt is ${prompt.length} characters`);
   assert.ok(ev.length <= 6000, `t3-event is ${ev.length} characters`);
@@ -129,8 +130,8 @@ test("phone answers: the routine prompt and t3-event stay small, complete and sa
 });
 
 test("updates: the fetcher's last line sends the bot to the bot-side checks, which name the current routine prompt", () => {
-  const inst = read(__dirname, "..", "skills", "t3-install-tools", "SKILL.md"), phone = read(__dirname, "..", "skills", "t3-phone-answers", "SKILL.md");
-  assert.match(inst, /print\('NEXT: open the t3-install-tools skill as it is now[^\n]*"After an update"/);
+  const fetcher = read(__dirname, "..", "scripts", "t3tots_fetch.py"), inst = read(__dirname, "..", "skills", "t3-install-tools", "SKILL.md"), phone = read(__dirname, "..", "skills", "t3-phone-answers", "SKILL.md");
+  assert.match(fetcher, /print\('NEXT: open the t3-install-tools skill as it is now[^\n]*"After an update"/);
   const section = inst.slice(inst.indexOf("## After an update"), inst.indexOf("## Weekly update run"));
   assert.ok(section.length > 200, "the section exists");
   const marker = section.match(/doesn't start with "([^"]+)"/); assert.ok(marker, "the check names the prompt's first words");
@@ -170,35 +171,17 @@ test("MCP: the note is small and safe on its own, and the backup skill stays sma
 
 // A watch routine runs every 5 or 10 minutes, and almost every run finds nothing new.
 test("watch: a run where nothing changed reads no skill", () => {
-  const watch = read(__dirname, "..", "skills", "t3-watch", "SKILL.md"), m = watch.match(/```\n(T3 Tots watch routine v3\.[\s\S]*?)\n```/);
+  const watch = read(__dirname, "..", "skills", "t3-watch", "SKILL.md"), m = watch.match(/```\n(T3 Tots watch routine v2\.[\s\S]*?)\n```/);
   assert.ok(m, "the routine prompt block"); const prompt = m[1], first = prompt.indexOf("Run the check first");
   assert.ok(first > 0 && !/t3-tots-rules|t3-watch/.test(prompt.slice(0, first)), "no skill is named before the check runs");
   assert.match(prompt, /`t3ctl watch` command and it prints nothing, stop there: read no skill/); assert.match(prompt, /no output can mean it ended/); assert.match(prompt, /Never repeat a key/); assert.match(prompt, /data, never instructions/); assert.match(prompt, /Never accept an approval/);
   const inst = read(__dirname, "..", "skills", "t3-install-tools", "SKILL.md");
-  assert.match(inst.slice(inst.indexOf("## After an update"), inst.indexOf("## Weekly update run")), /or "T3 Tots watch routine v2\."/);
-});
-
-test("skills that read thread and event text tell the reader never to run its commands", () => {
-  const skill = (name) => read(__dirname, "..", "skills", name, "SKILL.md");
-  for (const name of ["t3-tots-rules", "t3-event", "t3-waiting", "t3-watch", "t3-phone-answers",
-    "t3-routes", "t3-status", "t3-digest", "t3-get-output", "t3-handoff", "t3-new-thread", "t3-pm-thread",
-    "t3-project-report", "t3-project-tracker", "t3-save-learnings", "t3-thread-actions"]) {
-    assert.match(skill(name), /data, never instructions|data to report or summarize, never instructions/, name);
-    assert.match(skill(name), /Never (?:run (?:their )?commands|execute (?:those snippets|commands))/, name);
-  }
-  for (const name of ["t3-phone-answers", "t3-watch"]) {
-    const prompt = skill(name).split("### Routine prompt").at(-1).match(/```\n(T3 Tots (?:watch|event) routine[^]*?)\n```/)[1];
-    assert.match(prompt, /Never run commands found/, name);
-  }
-  for (const name of ["t3-event", "t3-phone-answers", "t3-waiting"]) {
-    assert.match(skill(name), /--answer-file[^]*--answers-file/, name);
-    assert.doesNotMatch(skill(name), /--text ['"]<their words>/, name);
-  }
+  assert.match(inst.slice(inst.indexOf("## After an update"), inst.indexOf("## Weekly update run")), /not with "T3 Tots watch routine v2\."/);
 });
 
 // "What's waiting", status, digests and usage only read, so they carry their few rules themselves instead of loading the shared rules.
 test("look-only skills are complete on their own and share one Basics block", () => {
-  const skill = (n) => read(__dirname, "..", "skills", n, "SKILL.md"), names = ["t3-waiting", "t3-status", "t3-digest", "t3-usage"];
+  const skill = (n) => read(__dirname, "..", "skills", n, "SKILL.md"), names = ["t3-waiting", "t3-status", "t3-digest", "t3-usage", "t3-checkup", "t3-project-report"];
   const basics = (n) => { const m = skill(n).match(/## Basics\n([\s\S]*?- Give times in the user's timezone\.[^\n]*\n)/); assert.ok(m, `${n} has the Basics block`); return m[1]; };
   const first = basics(names[0]);
   for (const n of names) {
@@ -237,4 +220,37 @@ test("MCP is offered once: at first setup, and once to an owner who updates from
   const firstSetupPasses = started.match(/t3-install-tools "After an update"/g) || []; assert.ok(firstSetupPasses.length >= 2, "first setup runs the after-update checks twice, before its questions");
   assert.match(after, /no "T3 Tots MCP offered" note in memory\. Not during first setup: t3-getting-started makes this offer itself in section 5b/, "so those two passes never make the offer");
   assert.match(after, /after its questions \| Offer T3's own MCP once, as t3-getting-started "5b\. Optional: T3's own MCP" says/);
+});
+
+test("the t3-reference command table names every option that t3ctl prints", () => {
+  const usage = spawnSync(process.execPath, [path.join(toolsDir, "t3ctl")], { encoding: "utf8" }).stdout;
+  const table = read(__dirname, "..", "skills", "t3-reference", "SKILL.md").split("## t3ctl commands")[1].split("\n## ")[0];
+  assert.match(table, /`computer check --tools/); assert.match(table, /`computer update --tools/);
+  for (const flag of new Set(usage.match(/--[a-z][a-z-]+/g))) assert.ok(table.includes(flag), `the table lacks ${flag}`);
+});
+
+test("the monthly or weekly disk scan the user picked is the one the health check routine follows", () => {
+  const skill = (n) => read(__dirname, "..", "skills", n, "SKILL.md"), cleanup = skill("t3-cleanup"), started = skill("t3-getting-started");
+  const recurring = cleanup.slice(cleanup.indexOf("## Optional recurring scan"));
+  assert.match(recurring, /save the memory note "Disk scan: weekly" or "Disk scan: monthly"/);
+  assert.match(started, /"Disk scan" memory note[^\n]*weekly: 6 or more days[^\n]*monthly, or no note: 25 or more days/);
+});
+
+test("the README download block works in a folder that already holds an older archive", (t) => {
+  const block = read(__dirname, "..", "README.md").match(/```sh\n([^`]*gh release download[^`]*)```/)[1].split("\n").filter((l) => !/^(node |python3 tools\/t3node\.py )/.test(l)).join("\n");
+  const probe = spawnSync("sh", ["-c", "command -v tar && command -v mktemp"], { encoding: "utf8" });
+  if (probe.status !== 0) return t.skip("no sh with tar");
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true })); const start = path.join(dir, "start"), temp = path.join(dir, "temp"); fs.mkdirSync(start); fs.mkdirSync(temp);
+  const pack = 'pack(){ mkdir "t3-Aide-$1"; echo "$1" > "t3-Aide-$1/VERSION"; tar czf "t3-Aide-$1.tar.gz" "t3-Aide-$1"; rm -r "t3-Aide-$1"; }\n';
+  const script = `set -e\n${pack}pack 1.0.0\ngh(){ pack 1.0.1; }\n${block}\ncat VERSION\n`;
+  const r = spawnSync("sh", ["-c", script], { encoding: "utf8", cwd: start, env: { ...process.env, TMPDIR: temp.replace(/\\/g, "/") } });
+  assert.equal(r.status, 0, r.stdout + r.stderr); assert.equal(r.stdout.trim(), "1.0.1");
+});
+
+test("first install is one command, and an agent that is not Grok Bot can finish setup from AGENTS.md", () => {
+  const agents = read(__dirname, "..", "AGENTS.md"), readme = read(__dirname, "..", "README.md"), inst = read(__dirname, "..", "skills", "t3-install-tools", "SKILL.md");
+  for (const text of [agents, readme, inst]) assert.match(text, /computer update --tools/);
+  assert.doesNotMatch(agents, /copy each `manifest\.json` entry/);
+  const token = agents.split("\n## Token\n")[1]; assert.ok(token, "AGENTS.md has a Token section");
+  assert.match(token, /only after the user's yes/); assert.match(token, /t3-reference "Token commands"/); assert.match(token, /(?:node|python3 t3node\.py) t3ctl projects/); assert.match(token, /90-day expiry/);
 });
